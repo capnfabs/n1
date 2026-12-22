@@ -1,0 +1,290 @@
+//! End-to-end tests against a real Ubuntu 26.04 VM. Run with `make e2e`.
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const HOST: &str = "lima-n1-test";
+
+fn ssh_config() -> String {
+    format!("{}/.lima/n1-test/ssh.config", std::env::var("HOME").unwrap())
+}
+
+/// Runs a script as root in the VM; returns success and combined output.
+fn vm(script: &str) -> (bool, String) {
+    let quoted = script.replace('\'', "'\\''");
+    let o = Command::new("ssh")
+        .args(["-F", &ssh_config(), "-o", "ControlPath=none", HOST, &format!("sudo bash -c '{quoted}' 2>&1")])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+#[track_caller]
+fn vm_ok(script: &str) -> String {
+    let (ok, out) = vm(script);
+    assert!(ok, "in VM: {script}\n{out}");
+    out
+}
+#[track_caller]
+fn vm_fails(script: &str) {
+    let (ok, out) = vm(script);
+    assert!(!ok, "should fail in VM: {script}\n{out}");
+}
+
+struct App {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+}
+
+impl App {
+    fn new(toml: &str, files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("n1-config");
+        let app = App { config: config.clone(), dir };
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(app.repo()).unwrap();
+        app.sh("git init -q && git config user.name t && git config user.email t@example.invalid && git config commit.gpgsign false");
+        for (f, text) in files {
+            app.write(f, text);
+        }
+        app.write("deploy.toml", toml);
+        app.commit();
+        app
+    }
+    fn repo(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+    fn write(&self, file: &str, text: &str) {
+        fs::write(self.repo().join(file), text).unwrap();
+    }
+    fn sh(&self, script: &str) {
+        assert!(Command::new("sh").args(["-ec", script]).current_dir(self.repo()).status().unwrap().success());
+    }
+    fn commit(&self) {
+        self.sh("chmod +x *.sh 2>/dev/null || true; git add -A && git commit -qm change");
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_n1"));
+        c.args(args)
+            .current_dir(self.repo())
+            .env("N1_HOST", HOST)
+            .env("N1_SSH_ARGS", format!("-F {}", ssh_config()))
+            .env("N1_CONFIG_DIR", &self.config)
+            .stdin(Stdio::null());
+        c
+    }
+    #[track_caller]
+    fn ok(&self, args: &[&str]) -> String {
+        let (ok, out) = text(self.cmd(args).output().unwrap());
+        println!("$ n1 {}\n{out}", args.join(" "));
+        assert!(ok, "n1 {args:?} failed:\n{out}");
+        out
+    }
+    #[track_caller]
+    fn fails(&self, args: &[&str], reason: &str) {
+        let (ok, out) = text(self.cmd(args).output().unwrap());
+        println!("$ n1 {}\n{out}", args.join(" "));
+        assert!(!ok && out.contains(reason), "n1 {args:?} should fail with {reason:?}:\n{out}");
+    }
+}
+fn text(o: Output) -> (bool, String) {
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+fn units(app: &str) -> String {
+    vm_ok(&format!("ls /etc/systemd/system | grep '^n1-{app}[.]' || true")).replace('\n', " ")
+}
+fn active(app: &str) -> String {
+    vm_ok(&format!("sed -n 's/.*\"active\": \"\\(.*\\)\".*/\\1/p' /etc/n1/apps/{app}.json"))
+}
+#[track_caller]
+fn wait_for(what: &str, seconds: u64, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(seconds);
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn clean_slate() {
+    vm_ok(
+        "for f in $(ls /etc/systemd/system | grep '^n1-'); do systemctl disable -q --now $f; rm /etc/systemd/system/$f; done; systemctl daemon-reload
+         for u in $(cut -d: -f1 /etc/passwd | grep '^n1-'); do userdel $u; rm -rf /var/lib/${u#n1-}; done
+         systemctl disable -q --now n1firewall 2>/dev/null; nft delete table inet n1 2>/dev/null
+         rm -rf /tmp/n1-bundle.* /etc/n1 /opt/n1 /var/lib/n1 /usr/local/lib/n1 /etc/systemd/system/n1firewall.service; true",
+    );
+    // Two fake neighbours: one with a private address, one with a public one (documentation ranges).
+    vm_ok(
+        "for n in lan wan; do ip netns del $n 2>/dev/null; ip link del v-$n 2>/dev/null
+           ip netns add $n; ip link add v-$n type veth peer name eth0 netns $n; ip link set v-$n up; ip -n $n link set eth0 up; done
+         ip addr add 10.99.0.1/24 dev v-lan; ip -n lan addr add 10.99.0.2/24 dev eth0
+         ip addr add 203.0.113.1/24 dev v-wan; ip -n wan addr add 203.0.113.2/24 dev eth0
+         ip addr add 2001:db8::1/64 dev v-wan nodad; ip -n wan addr add 2001:db8::2/64 dev eth0 nodad",
+    );
+}
+
+const JOB: &str = "name='e2e-job'\ncheck='./check.sh'\nsecrets=['TOKEN']\nenv={GREETING='hi 100%'}\n
+[jobs.tick]\ncommand='./tick.sh'\nschedule=['*-*-* 03:00']\n";
+const TICK: &str = "#!/bin/sh\necho \"$GREETING token=$TOKEN tz=$TZ\" | tee -a \"$HOME/ticks\"\n";
+const WEB: &str = "name='e2e-web'\n[services.web]\ncommand='/usr/bin/python3 -m http.server 8101'\nport=8101\nhealth='/'\n";
+
+#[test]
+#[ignore = "needs the VM"]
+fn whole_life_of_apps() {
+    let web = App::new(WEB, &[("index.html", "hello")]);
+    clean_slate();
+    let job = App::new(JOB, &[("tick.sh", TICK), ("check.sh", "#!/bin/sh\necho check-ran\n")]);
+
+    // Not set up, then set up twice
+    fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=private\n").unwrap();
+    job.fails(&["push"], "n1 host setup");
+    vm_fails("ls -d /tmp/n1-bundle.*"); // secrets are not left behind
+    job.ok(&["host", "setup"]);
+    job.ok(&["host", "setup"]);
+    vm_ok("systemctl is-enabled n1firewall && ! systemctl is-active n1firewall-revert.timer");
+
+
+    // Independent apps, so these run at the same time
+    std::thread::scope(|s| {
+        s.spawn(|| job_life(&job));
+        s.spawn(|| web_life(&web));
+    });
+    // These disturb the whole VM
+    dropped_connections(&job);
+    reboot_and_uninstall(&job, &web);
+}
+
+fn job_life(job: &App) {
+    // Refusals before anything is sent
+    job.write("tick.sh", &TICK.replace("tz", "zone"));
+    job.fails(&["push"], "uncommitted changes");
+    job.sh("git checkout -q tick.sh");
+    fs::write(job.config.join("e2e-job.env"), "").unwrap();
+    job.fails(&["push"], "TOKEN is missing");
+    fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=private\n").unwrap();
+
+    // First install, paused, then running
+    assert!(job.ok(&["push", "--paused"]).contains("check-ran"));
+    vm_fails("systemctl is-active n1-e2e-job.tick.timer");
+    vm_fails("systemctl is-enabled n1-e2e-job.tick.timer");
+    job.ok(&["push"]); // stays paused
+    vm_fails("systemctl is-active n1-e2e-job.tick.timer");
+    job.ok(&["resume"]);
+    vm_ok("systemctl is-active n1-e2e-job.tick.timer && systemctl is-enabled n1-e2e-job.tick.timer");
+    assert_eq!(units("e2e-job"), "n1-e2e-job.self-check.service n1-e2e-job.tick.service n1-e2e-job.tick.timer");
+    assert!(job.ok(&["run", "tick"]).contains("hi 100% token=s3cret tz=Europe/Berlin"));
+    assert!(job.ok(&["status"]).contains("last ok at"));
+    assert!(job.ok(&["logs"]).contains("token=s3cret"));
+    job.fails(&["run", "nope"], "no job");
+    vm_fails("grep -r private /etc/n1"); // undeclared secrets stay on the Mac
+    vm_fails("sudo -u nobody cat /etc/n1/secrets/e2e-job/*.env");
+    vm_fails("sudo -u n1-e2e-job sh -c \"cat /etc/n1/secrets/e2e-job/*.env\"");
+    vm_fails("sudo -u n1-e2e-job touch /opt/n1/apps/e2e-job/releases/*/x");
+
+    // A failed check restores the previous code, settings and units
+    let good = active("e2e-job");
+    job.write("check.sh", "#!/bin/sh\necho broken; exit 1\n");
+    job.write("deploy.toml", &JOB.replace("jobs.tick", "jobs.other").replace("hi 100%", "bye"));
+    job.commit();
+    job.fails(&["push"], "is active again");
+    assert_eq!(active("e2e-job"), good);
+    assert_eq!(units("e2e-job"), "n1-e2e-job.self-check.service n1-e2e-job.tick.service n1-e2e-job.tick.timer");
+    vm_ok("systemctl is-active n1-e2e-job.tick.timer");
+    assert!(job.ok(&["run", "tick"]).contains("hi 100%"));
+
+    // An invalid schedule is caught before the running version is touched
+    job.write("check.sh", "#!/bin/sh\ntrue\n");
+    job.write("deploy.toml", &JOB.replace("*-*-* 03:00", "whenever"));
+    job.commit();
+    let since = vm_ok("systemctl show -P ActiveEnterTimestampMonotonic n1-e2e-job.tick.timer");
+    job.fails(&["push"], "systemd rejected");
+    assert_eq!(vm_ok("systemctl show -P ActiveEnterTimestampMonotonic n1-e2e-job.tick.timer"), since);
+    assert_eq!(active("e2e-job"), good);
+
+    // Renaming a job removes its old units; rollback brings them back
+    job.write("deploy.toml", &JOB.replace("jobs.tick", "jobs.tock").replace("03:00", "04:00"));
+    job.commit();
+    job.ok(&["push"]);
+    assert_eq!(units("e2e-job"), "n1-e2e-job.self-check.service n1-e2e-job.tock.service n1-e2e-job.tock.timer");
+    assert!(!vm_ok("systemctl list-units --all 'n1-e2e-job.*'").contains("tick"));
+    job.ok(&["rollback"]);
+    assert_eq!(active("e2e-job"), good);
+    assert!(units("e2e-job").contains("tick.timer"));
+
+    // A running job is allowed to finish
+    job.write("deploy.toml", JOB);
+    job.write("tick.sh", "#!/bin/sh\nsleep 8\necho finished >> $HOME/slow\n");
+    job.commit();
+    job.ok(&["push"]);
+    vm_ok("systemctl start --no-block n1-e2e-job.tick.service");
+    assert!(job.ok(&["push"]).contains("Waiting for n1-e2e-job.tick.service"));
+    vm_ok("grep -q finished /var/lib/e2e-job/slow");
+    assert_eq!(vm_ok("ls /opt/n1/apps/e2e-job/releases | wc -l"), "3");
+    assert_eq!(vm_ok("ls /etc/n1/secrets/e2e-job | wc -l"), "3");
+}
+
+fn web_life(web: &App) {
+    // A second app with a port
+    web.ok(&["push"]);
+    let curl = |ns: &str, url: &str| format!("ip netns exec {ns} curl -gsf -m 3 {url}");
+    vm_ok(&curl("lan", "http://10.99.0.1:8101/index.html"));
+    vm_fails(&curl("wan", "http://203.0.113.1:8101/index.html"));
+    vm_fails(&curl("wan", "http://[2001:db8::1]:8101/index.html"));
+    // An undeclared listener isn't reachable, even from the LAN; SSH is, but not from outside
+    vm_ok("systemd-run --quiet --collect --unit=stray python3 -m http.server 8999; sleep 1; curl -sf -o /dev/null localhost:8999");
+    vm_fails(&curl("lan", "http://10.99.0.1:8999/"));
+    vm_ok("systemctl stop stray");
+    vm_ok("ip netns exec lan timeout 3 bash -c \": < /dev/tcp/10.99.0.1/22\"");
+    vm_fails("ip netns exec wan timeout 3 bash -c \": < /dev/tcp/203.0.113.1/22\"");
+
+    // Port clash, and a service that doesn't listen where it said
+    let clash = App::new(&WEB.replace("e2e-web", "e2e-clash"), &[]);
+    clash.fails(&["push"], "already belongs to e2e-web");
+    web.write("deploy.toml", &WEB.replace("port=8101", "port=8102"));
+    web.commit();
+    web.fails(&["push"], "is active again"); // binds 8101, which it no longer declares
+    vm_ok(&curl("lan", "http://10.99.0.1:8101/index.html"));
+}
+
+fn dropped_connections(job: &App) {
+    // SSH drops mid-deploy: reconnect, and separately, the Mac goes away for good
+    job.write("deploy.toml", &format!("build='sleep 8'\n{JOB}"));
+    job.commit();
+    let push = job.cmd(&["push"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    vm("pkill -f sshd-session"); // cuts this connection too
+    let (ok, out) = text(push.wait_with_output().unwrap());
+    println!("{out}");
+    assert!(ok && out.contains("Reconnecting"), "{out}");
+
+    let before = active("e2e-job");
+    let mut push = job.cmd(&["push"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    push.kill().unwrap();
+    push.wait().unwrap();
+    vm("pkill -f sshd-session");
+    wait_for("the detached deploy", 60, || active("e2e-job") != before && vm("systemctl is-active n1-e2e-job.tick.timer").0);
+}
+
+fn reboot_and_uninstall(job: &App, web: &App) {
+    // Survives a reboot
+    vm("systemctl reboot");
+    std::thread::sleep(Duration::from_secs(10));
+    wait_for("the VM to come back", 120, || vm("true").0);
+    wait_for("the web app", 30, || vm("curl -sf localhost:8101").0);
+    vm_ok("nft list table inet n1 | grep -q 8101 && systemctl is-active n1-e2e-job.tick.timer");
+
+    // Uninstall keeps data and leaves the other app alone; purge deletes it
+    web.ok(&["uninstall"]);
+    assert_eq!(units("e2e-web"), "");
+    vm_fails("nft list table inet n1 | grep 8101");
+    job.ok(&["uninstall"]);
+    assert_eq!(units("e2e-job"), "");
+    vm_ok("test -s /var/lib/e2e-job/ticks && ! test -e /opt/n1/apps/e2e-job && ! test -e /etc/n1/secrets/e2e-job");
+    job.ok(&["push"]); // reinstall finds its data
+    vm_ok("test -s /var/lib/e2e-job/ticks && systemctl is-active n1-e2e-job.tick.timer");
+    job.ok(&["uninstall", "--purge", "--yes"]);
+    vm_ok("! test -e /var/lib/e2e-job && ! id n1-e2e-job");
+    web.ok(&["uninstall", "--purge", "--yes"]);
+    assert_eq!(vm_ok("ls /opt/n1/apps /etc/n1/apps /etc/n1/secrets | grep e2e || true"), "");
+}
