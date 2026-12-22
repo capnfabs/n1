@@ -49,7 +49,8 @@ pub enum Runtime {
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub command: String,
-    /// systemd OnCalendar expressions, without a timezone.
+    /// systemd OnCalendar expressions, without a timezone. Without any, the job only runs through `n1 run`.
+    #[serde(default)]
     pub schedule: Vec<String>,
     /// Random delay added to each start, in seconds.
     #[serde(default)]
@@ -148,7 +149,6 @@ impl Config {
         }
         for (name, j) in &self.jobs {
             single_line(&format!("jobs.{name}.command"), &j.command)?;
-            ensure!(!j.schedule.is_empty(), "jobs.{name}.schedule is empty");
             for s in &j.schedule {
                 single_line(&format!("jobs.{name}.schedule"), s)?;
             }

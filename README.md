@@ -65,6 +65,9 @@ Without APP, the app in the current folder is used. `--host` or `N1_HOST` picks 
     catch_up = false                 # run after boot if one was missed while off
     systemd = { MemoryMax = "1G" }   # extra [Service] settings
 
+    [jobs.sync-now]                  # no schedule: only runs through `n1 run sync-now`
+    command = "python sync.py --now"
+
     [services.web]
     command = "./server"             # must listen on $PORT, on all addresses
     port = 8101

@@ -424,24 +424,17 @@ fn install_chrome() -> Result<()> {
 
 // --- activating releases -----------------------------------------------------
 
-fn installed_units(app: &str) -> Result<Vec<String>> {
+/// Installed units of an app, with their text.
+fn installed_units(app: &str) -> Result<BTreeMap<String, String>> {
     let p = units::prefix(app);
-    let mut v: Vec<String> = fs::read_dir(UNITS)?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(&p) && (n.ends_with(".service") || n.ends_with(".timer")))
-        .collect();
-    v.sort();
-    Ok(v)
-}
-
-/// Units that start by themselves: timers, and services that aren't run by a timer.
-fn startable(units: &[String]) -> Vec<&str> {
-    let runs_by_itself = |u: &&String| match u.strip_suffix(".service") {
-        Some(base) => !units.contains(&format!("{base}.timer")) && !base.ends_with(&format!(".{SELF_CHECK}")),
-        None => true,
-    };
-    units.iter().filter(runs_by_itself).map(String::as_str).collect()
+    let mut out = BTreeMap::new();
+    for e in fs::read_dir(UNITS)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&p) && (n.ends_with(".service") || n.ends_with(".timer")) {
+            out.insert(n, fs::read_to_string(e.path())?);
+        }
+    }
+    Ok(out)
 }
 
 fn systemctl(verb: &[&str], units: &[&str]) -> Result<()> {
@@ -454,11 +447,11 @@ fn systemctl(verb: &[&str], units: &[&str]) -> Result<()> {
 /// Stops the app. Running jobs may finish; they are not killed.
 fn quiesce(app: &str) -> Result<()> {
     let all = installed_units(app)?;
-    let own = startable(&all);
+    let own = units::startable(&all);
     systemctl(&["stop"], &own)?;
     let deadline = Instant::now() + Duration::from_secs(900);
     let mut announced = false;
-    for job in all.iter().filter(|u| u.ends_with(".service") && !own.contains(&u.as_str())) {
+    for job in all.keys().filter(|u| u.ends_with(".service") && !own.contains(&u.as_str())) {
         while matches!(output("systemctl", &["show", "-P", "ActiveState", job])?.as_str(), "activating" | "active" | "deactivating") {
             if !announced {
                 println!("Waiting for {job} to finish");
@@ -522,8 +515,7 @@ fn activate(r: &Record, checks: bool) -> Result<()> {
         println!("Running the app's check");
         start_and_show(&units::unit(app, SELF_CHECK, "service")).context("the app's check failed")?;
     }
-    let names: Vec<String> = wanted.into_keys().collect();
-    let own = startable(&names);
+    let own = units::startable(&wanted);
     if r.paused {
         return systemctl(&["disable", "--quiet"], &own);
     }
@@ -619,7 +611,7 @@ fn delete_units(names: &[String]) -> Result<()> {
 
 fn remove_units(app: &str) -> Result<()> {
     quiesce(app)?;
-    let all = installed_units(app)?;
+    let all: Vec<String> = installed_units(app)?.into_keys().collect();
     if all.is_empty() { Ok(()) } else { delete_units(&all) }
 }
 
@@ -699,7 +691,11 @@ fn status(app: Option<&str>) -> Result<()> {
             println!("  kept releases: {}", releases(&r.app).join(", "));
         }
         let cfg = release_config(&r.app, &r.active)?;
-        for job in cfg.jobs.keys() {
+        for (job, j) in &cfg.jobs {
+            if j.schedule.is_empty() {
+                println!("  job {job}: on demand (`n1 run {job}`)");
+                continue;
+            }
             let svc = units::unit(&r.app, job, "service");
             let show = |unit: &str, prop: &str| output("systemctl", &["show", "-P", prop, unit]);
             let ended = show(&svc, "ExecMainExitTimestamp")?;
@@ -763,12 +759,6 @@ fn host_setup() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn startable_skips_timer_driven_and_check_units() {
-        let u = ["n1-a.self-check.service", "n1-a.tick.service", "n1-a.tick.timer", "n1-a.web.service"].map(String::from);
-        assert_eq!(startable(&u), ["n1-a.tick.timer", "n1-a.web.service"]);
-    }
 
     #[test]
     fn operation_ids_cannot_escape_the_folder() {

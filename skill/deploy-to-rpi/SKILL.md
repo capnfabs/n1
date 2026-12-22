@@ -27,6 +27,8 @@ something, say so and suggest improving n1. Read-only SSH commands for debugging
    - Code that uses local time matches `timezone`.
    - `check` proves the app can start on the Pi (dependencies, config, data folder) without side
      effects such as sending notifications. Add a small self-check mode if there is none.
+   - Jobs without a `schedule` run only through `n1 run JOB`. Offer these for a full run right now or
+     a test notification, so the user can see the whole chain working.
    - `test` runs the repo's tests. Consider a test that the schedule is what the app expects.
 4. Have the user fill in the secrets file (`chmod 600`). Don't print its values.
 5. Commit when the user agrees; `n1 push` ships only committed code.

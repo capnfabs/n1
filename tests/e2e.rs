@@ -124,7 +124,8 @@ fn clean_slate() {
 }
 
 const JOB: &str = "name='e2e-job'\ncheck='./check.sh'\nsecrets=['TOKEN']\nenv={GREETING='hi 100%'}\n
-[jobs.tick]\ncommand='./tick.sh'\nschedule=['*-*-* 03:00']\n";
+[jobs.tick]\ncommand='./tick.sh'\nschedule=['*-*-* 03:00']\n
+[jobs.manual]\ncommand='./manual.sh'\n";
 const TICK: &str = "#!/bin/sh\necho \"$GREETING token=$TOKEN tz=$TZ\" | tee -a \"$HOME/ticks\"\n";
 const WEB: &str = "name='e2e-web'\n[services.web]\ncommand='/usr/bin/python3 -m http.server 8101'\nport=8101\nhealth='/'\n";
 
@@ -133,7 +134,8 @@ const WEB: &str = "name='e2e-web'\n[services.web]\ncommand='/usr/bin/python3 -m 
 fn whole_life_of_apps() {
     let web = App::new(WEB, &[("index.html", "hello")]);
     clean_slate();
-    let job = App::new(JOB, &[("tick.sh", TICK), ("check.sh", "#!/bin/sh\necho check-ran\n")]);
+    let job = App::new(JOB, &[("tick.sh", TICK), ("check.sh", "#!/bin/sh\necho check-ran\n"),
+        ("manual.sh", "#!/bin/sh\necho manual-ran | tee -a $HOME/manual\n")]);
 
     // Not set up, then set up twice
     fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=private\n").unwrap();
@@ -171,11 +173,13 @@ fn job_life(job: &App) {
     vm_fails("systemctl is-active n1-e2e-job.tick.timer");
     job.ok(&["resume"]);
     vm_ok("systemctl is-active n1-e2e-job.tick.timer && systemctl is-enabled n1-e2e-job.tick.timer");
-    assert_eq!(units("e2e-job"), "n1-e2e-job.self-check.service n1-e2e-job.tick.service n1-e2e-job.tick.timer");
+    assert_eq!(units("e2e-job"), "n1-e2e-job.manual.service n1-e2e-job.self-check.service n1-e2e-job.tick.service n1-e2e-job.tick.timer");
     assert!(job.ok(&["run", "tick"]).contains("hi 100% token=s3cret tz=Europe/Berlin"));
     assert!(job.ok(&["status"]).contains("last ok at"));
     assert!(job.ok(&["logs"]).contains("token=s3cret"));
     job.fails(&["run", "nope"], "no job");
+    vm_ok("! test -e /var/lib/e2e-job/manual"); // pushes and resume must not start on-demand jobs
+    assert!(job.ok(&["run", "manual"]).contains("manual-ran"));
     vm_fails("grep -r private /etc/n1"); // undeclared secrets stay on the Mac
     vm_fails("sudo -u nobody cat /etc/n1/secrets/e2e-job/*.env");
     vm_fails("sudo -u n1-e2e-job sh -c \"cat /etc/n1/secrets/e2e-job/*.env\"");
@@ -188,7 +192,7 @@ fn job_life(job: &App) {
     job.commit();
     job.fails(&["push"], "is active again");
     assert_eq!(active("e2e-job"), good);
-    assert_eq!(units("e2e-job"), "n1-e2e-job.self-check.service n1-e2e-job.tick.service n1-e2e-job.tick.timer");
+    assert_eq!(units("e2e-job"), "n1-e2e-job.manual.service n1-e2e-job.self-check.service n1-e2e-job.tick.service n1-e2e-job.tick.timer");
     vm_ok("systemctl is-active n1-e2e-job.tick.timer");
     assert!(job.ok(&["run", "tick"]).contains("hi 100%"));
 
@@ -205,7 +209,7 @@ fn job_life(job: &App) {
     job.write("deploy.toml", &JOB.replace("jobs.tick", "jobs.tock").replace("03:00", "04:00"));
     job.commit();
     job.ok(&["push"]);
-    assert_eq!(units("e2e-job"), "n1-e2e-job.self-check.service n1-e2e-job.tock.service n1-e2e-job.tock.timer");
+    assert_eq!(units("e2e-job"), "n1-e2e-job.manual.service n1-e2e-job.self-check.service n1-e2e-job.tock.service n1-e2e-job.tock.timer");
     assert!(!vm_ok("systemctl list-units --all 'n1-e2e-job.*'").contains("tick"));
     job.ok(&["rollback"]);
     assert_eq!(active("e2e-job"), good);
@@ -273,6 +277,8 @@ fn reboot_and_uninstall(job: &App, web: &App) {
     wait_for("the VM to come back", 120, || vm("true").0);
     wait_for("the web app", 30, || vm("curl -sf localhost:8101").0);
     vm_ok("nft list table inet n1 | grep -q 8101 && systemctl is-active n1-e2e-job.tick.timer");
+
+    assert_eq!(vm_ok("wc -l < /var/lib/e2e-job/manual"), "1"); // still only the explicit run
 
     // Uninstall keeps data and leaves the other app alone; purge deletes it
     web.ok(&["uninstall"]);
