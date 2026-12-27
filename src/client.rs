@@ -12,7 +12,7 @@ static AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent.bin"));
 /// ssh's own exit code for connection problems.
 const SSH_FAILED: i32 = 255;
 
-const TEMPLATE: &str = r#"# How n1 runs this app on the Pi. All settings: ~/Code/n1/README.md
+const TEMPLATE: &str = r#"# How n1 runs this app on the Pi. All settings: https://github.com/capnfabs/n1#deploytoml
 name = "NAME"
 test = "true"                 # run on this Mac before every push
 # check = "python app.py --self-check"   # run on the Pi after installing; failure rolls back

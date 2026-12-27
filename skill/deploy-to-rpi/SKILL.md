@@ -6,8 +6,13 @@ description: Deploy an app to the user's Raspberry Pi with the n1 tool, and mana
 # Deploy to the Raspberry Pi
 
 `n1` does the work; this skill is about configuring it well. The reference for `deploy.toml` and all
-commands is `~/Code/n1/README.md`. Read it before writing a config. If `n1` is missing, run
-`make install` in `~/Code/n1`.
+commands is the `README.md` at the root of the n1 repo. Read it before writing a config. This skill's
+folder is normally a link into a checkout of that repo, so this prints the root:
+
+    git -C <this skill's folder> rev-parse --show-toplevel
+
+If that isn't an n1 checkout, use https://github.com/capnfabs/n1. If the `n1` command is missing, run
+`make install` in the checkout.
 
 Don't change the Pi by hand over SSH: the next push would undo or conflict with it. If n1 lacks
 something, say so and suggest improving n1. Read-only SSH commands for debugging are fine.
