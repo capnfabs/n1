@@ -74,8 +74,8 @@ Without APP, the app in the current folder is used. `--host` or `N1_HOST` picks 
     health = "/healthz"              # must answer below 400 after a push
 
 In commands, `python` is the app's venv and `./x` is a file in the release. They are not run by a
-shell. `$HOME` is the app's data folder, `/var/lib/<name>`, and the only place it can write
-besides `/tmp`.
+shell. `$HOME` is the app's data folder, `/var/lib/n1/apps/<name>`, and the only place it
+can write besides `/tmp`.
 
 ## How it works
 

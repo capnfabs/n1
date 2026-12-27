@@ -116,7 +116,6 @@ impl Config {
     fn validate(&self) -> Result<()> {
         const NAME_RULE: &str = "use lowercase letters, digits and dashes, at most 24 characters";
         ensure!(valid_name(&self.name), "name {:?}: {NAME_RULE}", self.name);
-        ensure!(self.name != "n1", "the name \"n1\" is reserved");
         ensure!(!(self.jobs.is_empty() && self.services.is_empty()), "declare at least one job or service");
         single_line("timezone", &self.timezone)?;
         for p in &self.packages {
@@ -217,7 +216,6 @@ mod tests {
     fn rejects_bad_input() {
         assert!(err("name='app'").contains("at least one"));
         assert!(err(&MINIMAL.replace("'app'", "'../x'")).contains("lowercase"));
-        assert!(err(&MINIMAL.replace("'app'", "'n1'")).contains("reserved"));
         assert!(err(&format!("typo=1\n{MINIMAL}")).contains("typo"));
         assert!(err(&MINIMAL.replace("jobs.tick", "jobs.self-check")).contains("reserved"));
         assert!(err(&MINIMAL.replace("'./tick'", "\"a\\nUser=root\"")).contains("single line"));

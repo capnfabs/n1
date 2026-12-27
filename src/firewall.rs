@@ -1,4 +1,6 @@
 //! The host firewall: nothing inbound except SSH and declared ports, from private addresses only.
+//!
+//! Why only the local network: `decisions/2026-12-27-only-pi-5-on-local-network.md`.
 use crate::units::{PRIVATE_V4, PRIVATE_V6};
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};

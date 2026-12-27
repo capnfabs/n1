@@ -109,7 +109,7 @@ fn wait_for(what: &str, seconds: u64, f: impl Fn() -> bool) {
 fn clean_slate() {
     vm_ok(
         "for f in $(ls /etc/systemd/system | grep '^n1-'); do systemctl disable -q --now $f; rm /etc/systemd/system/$f; done; systemctl daemon-reload
-         for u in $(cut -d: -f1 /etc/passwd | grep '^n1-'); do userdel $u; rm -rf /var/lib/${u#n1-}; done
+         for u in $(cut -d: -f1 /etc/passwd | grep '^n1-'); do userdel $u; done
          systemctl disable -q --now n1firewall 2>/dev/null; nft delete table inet n1 2>/dev/null
          rm -rf /tmp/n1-bundle.* /etc/n1 /opt/n1 /var/lib/n1 /usr/local/lib/n1 /etc/systemd/system/n1firewall.service; true",
     );
@@ -151,6 +151,7 @@ fn whole_life_of_apps() {
         s.spawn(|| job_life(&job));
         s.spawn(|| web_life(&web));
     });
+    names_of_system_folders();
     // These disturb the whole VM
     dropped_connections(&job);
     reboot_and_uninstall(&job, &web);
@@ -178,7 +179,7 @@ fn job_life(job: &App) {
     assert!(job.ok(&["status"]).contains("last ok at"));
     assert!(job.ok(&["logs"]).contains("token=s3cret"));
     job.fails(&["run", "nope"], "no job");
-    vm_ok("! test -e /var/lib/e2e-job/manual"); // pushes and resume must not start on-demand jobs
+    vm_ok("! test -e /var/lib/n1/apps/e2e-job/manual"); // pushes and resume must not start on-demand jobs
     assert!(job.ok(&["run", "manual"]).contains("manual-ran"));
     vm_fails("grep -r private /etc/n1"); // undeclared secrets stay on the Mac
     vm_fails("sudo -u nobody cat /etc/n1/secrets/e2e-job/*.env");
@@ -222,7 +223,7 @@ fn job_life(job: &App) {
     job.ok(&["push"]);
     vm_ok("systemctl start --no-block n1-e2e-job.tick.service");
     assert!(job.ok(&["push"]).contains("Waiting for n1-e2e-job.tick.service"));
-    vm_ok("grep -q finished /var/lib/e2e-job/slow");
+    vm_ok("grep -q finished /var/lib/n1/apps/e2e-job/slow");
     assert_eq!(vm_ok("ls /opt/n1/apps/e2e-job/releases | wc -l"), "3");
     assert_eq!(vm_ok("ls /etc/n1/secrets/e2e-job | wc -l"), "3");
 }
@@ -248,6 +249,21 @@ fn web_life(web: &App) {
     web.commit();
     web.fails(&["push"], "is active again"); // binds 8101, which it no longer declares
     vm_ok(&curl("lan", "http://10.99.0.1:8101/index.html"));
+}
+
+/// Apps may be called like n1 itself, or like something else that has a folder in /var/lib.
+fn names_of_system_folders() {
+    let before = vm_ok("stat -c '%U %a' /var/lib/dpkg /var/lib/n1 /var/lib/n1/ops; ls /var/lib/dpkg");
+    for name in ["n1", "dpkg"] {
+        let toml = format!("name='{name}'\n[jobs.save]\ncommand='./save.sh'\n");
+        let app = App::new(&toml, &[("save.sh", "#!/bin/sh\necho saved | tee $HOME/file\n")]);
+        app.ok(&["push"]);
+        assert!(app.ok(&["run", "save"]).contains("saved"));
+        vm_ok(&format!("test -s /var/lib/n1/apps/{name}/file"));
+        app.ok(&["uninstall", "--purge", "--yes"]);
+        vm_ok(&format!("! test -e /var/lib/n1/apps/{name}"));
+    }
+    assert_eq!(vm_ok("stat -c '%U %a' /var/lib/dpkg /var/lib/n1 /var/lib/n1/ops; ls /var/lib/dpkg"), before);
 }
 
 fn dropped_connections(job: &App) {
@@ -278,7 +294,7 @@ fn reboot_and_uninstall(job: &App, web: &App) {
     wait_for("the web app", 30, || vm("curl -sf localhost:8101").0);
     vm_ok("nft list table inet n1 | grep -q 8101 && systemctl is-active n1-e2e-job.tick.timer");
 
-    assert_eq!(vm_ok("wc -l < /var/lib/e2e-job/manual"), "1"); // still only the explicit run
+    assert_eq!(vm_ok("wc -l < /var/lib/n1/apps/e2e-job/manual"), "1"); // still only the explicit run
 
     // Uninstall keeps data and leaves the other app alone; purge deletes it
     web.ok(&["uninstall"]);
@@ -286,11 +302,11 @@ fn reboot_and_uninstall(job: &App, web: &App) {
     vm_fails("nft list table inet n1 | grep 8101");
     job.ok(&["uninstall"]);
     assert_eq!(units("e2e-job"), "");
-    vm_ok("test -s /var/lib/e2e-job/ticks && ! test -e /opt/n1/apps/e2e-job && ! test -e /etc/n1/secrets/e2e-job");
+    vm_ok("test -s /var/lib/n1/apps/e2e-job/ticks && ! test -e /opt/n1/apps/e2e-job && ! test -e /etc/n1/secrets/e2e-job");
     job.ok(&["push"]); // reinstall finds its data
-    vm_ok("test -s /var/lib/e2e-job/ticks && systemctl is-active n1-e2e-job.tick.timer");
+    vm_ok("test -s /var/lib/n1/apps/e2e-job/ticks && systemctl is-active n1-e2e-job.tick.timer");
     job.ok(&["uninstall", "--purge", "--yes"]);
-    vm_ok("! test -e /var/lib/e2e-job && ! id n1-e2e-job");
+    vm_ok("! test -e /var/lib/n1/apps/e2e-job && ! id n1-e2e-job");
     web.ok(&["uninstall", "--purge", "--yes"]);
     assert_eq!(vm_ok("ls /opt/n1/apps /etc/n1/apps /etc/n1/secrets | grep e2e || true"), "");
 }

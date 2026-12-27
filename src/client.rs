@@ -133,6 +133,7 @@ impl Remote {
         written.context("upload failed")
     }
 
+    /// Why only arm64: `decisions/2026-12-27-only-pi-5-on-local-network.md`.
     fn upload_agent(&mut self) -> Result<()> {
         // Identifies the build, so a new n1 replaces the copy on the Pi. Not a security check.
         let hash = AGENT.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));

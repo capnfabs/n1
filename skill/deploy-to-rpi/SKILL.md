@@ -1,6 +1,6 @@
 ---
 name: deploy-to-rpi
-description: Deploy an app to the user's Raspberry Pi (discobox) with the n1 tool, and manage apps already there. Use when the user wants to deploy, host, install, schedule or run something on the Pi, on discobox or on their home server, or to upgrade, roll back, pause, uninstall or debug an app there, or when a repo has a deploy.toml.
+description: Deploy an app to the user's Raspberry Pi with the n1 tool, and manage apps already there. Use when the user wants to deploy, host, install, schedule or run something on the Pi or on their home server, or to upgrade, roll back, pause, uninstall or debug an app there, or when a repo has a deploy.toml.
 ---
 
 # Deploy to the Raspberry Pi
@@ -21,7 +21,7 @@ something, say so and suggest improving n1. Read-only SSH commands for debugging
    - Which values are secret? They go in `~/.config/n1/<name>.env`, never in the repo.
    - Is a copy running elsewhere that must stop, and should its data move?
 3. Run `n1 init` and edit `deploy.toml`. Then check:
-   - It writes only below `$HOME` (`/var/lib/<name>`) or `/tmp`.
+   - It writes only below `$HOME` (`/var/lib/n1/apps/<name>`; use `$HOME`, not the path itself) or `/tmp`.
    - A service listens on `$PORT` on all addresses, not only localhost. Use ports from 8101 up.
    - Dependencies are pinned, and exist for ARM64 Linux.
    - Code that uses local time matches `timezone`.
@@ -35,7 +35,7 @@ something, say so and suggest improving n1. Read-only SSH commands for debugging
 6. If going live has side effects or replaces another copy, use `n1 push --paused`, then `n1 run JOB`
    if that is harmless, and ask the user before `n1 resume`.
 7. Verify with `n1 status <name>` and `n1 logs`. For a service, also open
-   `http://discobox.local:<port>` from the Mac. Report what you saw.
+   `http://<host>:<port>` from the Mac (`n1 push` prints the host). Report what you saw.
 8. Replace old install instructions in the app's README with the n1 commands.
 
 ## Existing apps

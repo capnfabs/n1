@@ -318,7 +318,7 @@ fn remove_release(app: &str, id: &str) -> Result<()> {
 
 fn create_user(app: &str) -> Result<()> {
     let user = units::user(app);
-    let data = format!("/var/lib/{app}");
+    let data = units::data_dir(app);
     if !succeeds("id", &[&user]) {
         ensure!(!Path::new(&data).exists(), "{data} already exists and doesn't belong to n1; rename the app");
         run("useradd", &["--system", "--user-group", "--no-create-home", "--home-dir", &data, "--shell", "/usr/sbin/nologin", &user])?;
@@ -642,7 +642,7 @@ fn uninstall(app: &str, purge: bool) -> Result<()> {
     remove_dir(Path::new(APPS).join(app))?;
     remove_dir(Path::new(SECRETS).join(app))?;
     apply_firewall()?;
-    let data = format!("/var/lib/{app}");
+    let data = units::data_dir(app);
     if purge && user_exists {
         let uid = output("id", &["-u", &user])?;
         if fs::symlink_metadata(&data).is_ok_and(|m| m.is_dir() && m.uid().to_string() == uid) {
@@ -732,7 +732,7 @@ fn host_setup() -> Result<()> {
         apt(&["update"])?;
         apt(&["install", "-y", "nftables"])?;
     }
-    for (d, mode) in [("/etc/n1", 0o755), (RECORDS, 0o755), (SECRETS, 0o700), (APPS, 0o755)] {
+    for (d, mode) in [("/etc/n1", 0o755), (RECORDS, 0o755), (SECRETS, 0o700), (APPS, 0o755), (&units::data_dir(""), 0o755)] {
         make_dir(d, mode)?;
     }
     write_file(

@@ -1,5 +1,7 @@
 //! Generates systemd units. Every unit refers to one release by its full path, so activating
 //! a release is just writing its units, and rolling back is writing the previous ones.
+//!
+//! Why not containers: `decisions/2026-12-22-native-systemd-not-containers.md`.
 use crate::config::{Config, Runtime, SELF_CHECK};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -8,6 +10,13 @@ use std::fmt::Write;
 pub const PRIVATE_V4: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
 pub const PRIVATE_V6: &[&str] = &["fe80::/10", "fc00::/7"];
 
+/// Where apps keep their data, relative to /var/lib. Apps get their own folder there so that no app
+/// name can clash with another program's: `decisions/2026-12-27-app-data-below-var-lib-n1.md`.
+const STATE: &str = "n1/apps";
+
+pub fn data_dir(app: &str) -> String {
+    format!("/var/lib/{STATE}/{app}")
+}
 pub fn prefix(app: &str) -> String {
     format!("n1-{app}.") // names contain no dots, so "a" never matches units of "a-b"
 }
@@ -61,14 +70,14 @@ ExecStart={}
 WorkingDirectory={release}
 User={user}
 Group={user}
-StateDirectory={app}
+StateDirectory={STATE}/{app}
 StateDirectoryMode=0700
 UMask=0077
 Environment={} {}
 ",
         x.kind,
         command(cfg, release, x.command),
-        quote(&format!("HOME=/var/lib/{app}")),
+        quote(&format!("HOME={}", data_dir(app))),
         quote(&format!("TZ={}", cfg.timezone)),
         user = user(app),
     );
@@ -195,6 +204,8 @@ mod tests {
             assert!(s.contains(want), "{want}");
         }
         assert!(!s.contains("EnvironmentFile"));
+        assert_eq!(lines(s, "StateDirectory"), ["StateDirectory=n1/apps/w"]);
+        assert!(s.contains(r#"Environment="HOME=/var/lib/n1/apps/w""#));
     }
 
     #[test]
