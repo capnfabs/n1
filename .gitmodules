@@ -1,0 +1,3 @@
+[submodule "sputnik"]
+	path = sputnik
+	url = git@github.com:capnfabs/sputnik.git

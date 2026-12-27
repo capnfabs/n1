@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" || exit 0; [ -e sputnik/core.md ] && exit 0; if git submodule update --init sputnik >&2; then m='sputnik/ was empty and has just been checked out. Read sputnik/core.md now and follow it.'; else m='The house style in sputnik/ is missing and could not be checked out. Tell the user before doing anything else.'; fi; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"reloadSkills\":true,\"additionalContext\":\"%s\"}}' \"$m\""
+          }
+        ]
+      }
+    ]
+  }
+}
