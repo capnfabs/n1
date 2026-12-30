@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,10 +30,12 @@ timezone = "Europe/Berlin"
 # command = "python app.py"
 # schedule = ["*-*-* 07:00"]  # systemd OnCalendar
 
-# [services.web]
-# command = "python server.py"   # must listen on $PORT
-# port = 8101
+# [http.web]                     # opens at http://NAME.local
+# command = "python server.py"   # must listen on $PORT, which n1 picks
 # health = "/"
+
+# [workers.queue]                # runs all the time; nothing connects to it
+# command = "python worker.py"
 "#;
 
 #[derive(Deserialize, Default)]
@@ -73,22 +76,18 @@ pub struct Remote {
 }
 
 impl Remote {
-    /// Order: --host / N1_HOST, deploy.toml, ~/.config/n1/config.toml.
+    /// Order: --host / N1_HOST, ~/.config/n1/config.toml.
     pub fn connect(host: Option<String>) -> Result<Self> {
-        let from_app = || if Path::new("deploy.toml").exists() { local_config().map(|c| c.host) } else { Ok(None) };
         let host = match host {
             Some(h) => h,
-            None => match from_app()? {
-                Some(h) => h,
-                None => {
-                    let p = config_dir()?.join("config.toml");
-                    let s: Settings = match fs::read_to_string(&p) {
-                        Ok(t) => toml::from_str(&t).with_context(|| format!("{} is not valid", p.display()))?,
-                        Err(_) => Settings::default(),
-                    };
-                    s.host.with_context(|| format!("no host set; put `host = \"user@pi.local\"` in {}", p.display()))?
-                }
-            },
+            None => {
+                let p = config_dir()?.join("config.toml");
+                let s: Settings = match fs::read_to_string(&p) {
+                    Ok(t) => toml::from_str(&t).with_context(|| format!("{} is not valid", p.display()))?,
+                    Err(_) => Settings::default(),
+                };
+                s.host.with_context(|| format!("no host set; put `host = \"user@pi\"` in {}", p.display()))?
+            }
         };
         ensure!(!host.starts_with('-') && !host.is_empty(), "host {host:?} is not valid");
         ensure!(!AGENT.is_empty(), "this n1 was built without its Linux half; run `make install` in the n1 repo");
@@ -211,6 +210,25 @@ impl Remote {
         let ok = self.ssh(false, false, &format!("{} confirm-firewall", self.agent))?.stdin(Stdio::null()).status()?.success();
         ensure!(ok, "can't open a new SSH connection with the firewall on; it turns itself off within 60 seconds");
         println!("{} is ready", self.host);
+        Ok(())
+    }
+
+    pub fn enable_tailscale(&self) -> Result<()> {
+        self.operation(&["enable-feature", "tailscale"])?;
+        print!("Press Enter once the nameserver is added: ");
+        std::io::stdout().flush()?;
+        std::io::stdin().read_line(&mut String::new())?;
+        let o = self.ssh(true, false, &format!("{} check-tailscale", self.agent))?.stdin(Stdio::null()).output()?;
+        let problem = String::from_utf8_lossy(&o.stderr);
+        ensure!(o.status.success(), "{}. Repeat `n1 host enable-feature tailscale` to check again", problem.trim().trim_start_matches("error: "));
+        let pi = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        println!("The Tailscale account sends names ending in .{pi} to the Pi");
+        // Any name works; this one can't be in a cache.
+        let name = format!("check-{}.{pi}", std::process::id());
+        match (name.as_str(), 80).to_socket_addrs() {
+            Ok(_) => println!("This Mac can look them up"),
+            Err(_) => println!("This Mac can't look them up yet. That's expected if it isn't connected to Tailscale"),
+        }
         Ok(())
     }
 }

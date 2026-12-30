@@ -120,8 +120,8 @@ SocketBindDeny=any
     s
 }
 
-/// All units of an app, by file name.
-pub fn render(cfg: &Config, release: &str, env_file: &str) -> BTreeMap<String, String> {
+/// All units of an app, by file name. `ports` has the port of each http service.
+pub fn render(cfg: &Config, release: &str, env_file: &str, ports: &BTreeMap<String, u16>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let app = &cfg.name;
     if let Some(check) = &cfg.check {
@@ -147,9 +147,11 @@ pub fn render(cfg: &Config, release: &str, env_file: &str) -> BTreeMap<String, S
         );
         out.insert(unit(app, name, "timer"), t);
     }
-    for (name, svc) in &cfg.services {
+    let http = cfg.http.iter().map(|(n, h)| (n, &h.command, ports.get(n).copied(), &h.systemd));
+    let workers = cfg.workers.iter().map(|(n, w)| (n, &w.command, None, &w.systemd));
+    for (name, command, port, extra) in http.chain(workers) {
         let lines = "Restart=always\nRestartSec=5\n".to_string();
-        let x = Exec { kind: "exec", command: &svc.command, port: svc.port, lines, extra: Some(&svc.systemd) };
+        let x = Exec { kind: "exec", command, port, lines, extra: Some(extra) };
         let body = service(cfg, release, env_file, name, x) + "\n[Install]\nWantedBy=multi-user.target\n";
         out.insert(unit(app, name, "service"), body);
     }
@@ -173,6 +175,9 @@ mod tests {
     fn cfg(text: &str) -> Config {
         Config::parse(text).unwrap()
     }
+    fn units(c: &Config, release: &str, env_file: &str) -> BTreeMap<String, String> {
+        render(c, release, env_file, &BTreeMap::from([("web".to_string(), 20000)]))
+    }
     fn lines<'a>(body: &'a str, key: &str) -> Vec<&'a str> {
         body.lines().filter(|l| l.starts_with(&format!("{key}="))).collect()
     }
@@ -181,7 +186,7 @@ mod tests {
     fn job_units() {
         let c = cfg("name='app'\nruntime='python'\ninternet=true\nsecrets=['S']\ncheck='python -V'\nenv={A='50% \"x\"'}\n
             [jobs.tick]\ncommand='python -I t.py %s'\nschedule=['06:30','07:00']\njitter=60\nsystemd={MemoryMax='1G'}");
-        let u = render(&c, "/r", "/s.env");
+        let u = units(&c, "/r", "/s.env");
         assert_eq!(u.keys().collect::<Vec<_>>(), ["n1-app.self-check.service", "n1-app.tick.service", "n1-app.tick.timer"]);
         let s = &u["n1-app.tick.service"];
         assert_eq!(lines(s, "ExecStart"), ["ExecStart=/r/.venv/bin/python -I t.py %%s"]);
@@ -198,27 +203,29 @@ mod tests {
 
     #[test]
     fn service_units() {
-        let u = render(&cfg("name='w'\n[services.web]\ncommand='./serve'\nport=8101"), "/r", "/s");
+        let u = units(&cfg("name='w'\n[http.web]\ncommand='./serve'\n[workers.bg]\ncommand='./bg'"), "/r", "/s");
         let s = &u["n1-w.web.service"];
-        for want in ["ExecStart=/r/serve", "PORT=8101", "SocketBindAllow=tcp:8101", "IPAddressDeny=any", "WantedBy=multi-user.target"] {
+        for want in ["ExecStart=/r/serve", "PORT=20000", "SocketBindAllow=tcp:20000", "IPAddressDeny=any", "WantedBy=multi-user.target"] {
             assert!(s.contains(want), "{want}");
         }
         assert!(!s.contains("EnvironmentFile"));
+        let w = &u["n1-w.bg.service"];
+        assert!(w.contains("WantedBy=multi-user.target") && !w.contains("PORT=") && !w.contains("SocketBindAllow"));
         assert_eq!(lines(s, "StateDirectory"), ["StateDirectory=n1/apps/w"]);
         assert!(s.contains(r#"Environment="HOME=/var/lib/n1/apps/w""#));
     }
 
     #[test]
     fn removed_and_renamed_units_are_stale() {
-        let u = render(&cfg("name='a'\n[jobs.new]\ncommand='./x'\nschedule=['daily']"), "/r", "/s");
+        let u = units(&cfg("name='a'\n[jobs.new]\ncommand='./x'\nschedule=['daily']"), "/r", "/s");
         let installed = ["n1-a.old.service", "n1-a.old.timer", "n1-a.new.timer"].map(|n| (n.to_string(), String::new())).into();
         assert_eq!(stale(&installed, &u), ["n1-a.old.service", "n1-a.old.timer"]);
     }
 
     #[test]
     fn only_timers_and_services_start_by_themselves() {
-        let u = render(&cfg("name='a'\ncheck='./c'\n[jobs.tick]\ncommand='./t'\nschedule=['daily']\n[jobs.manual]\ncommand='./m'\n
-            [services.web]\ncommand='./w'"), "/r", "/s");
+        let u = units(&cfg("name='a'\ncheck='./c'\n[jobs.tick]\ncommand='./t'\nschedule=['daily']\n[jobs.manual]\ncommand='./m'\n
+            [http.web]\ncommand='./w'"), "/r", "/s");
         assert!(u.contains_key("n1-a.manual.service") && !u.contains_key("n1-a.manual.timer"));
         assert_eq!(startable(&u), ["n1-a.tick.timer", "n1-a.web.service"]);
     }

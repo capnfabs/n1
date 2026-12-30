@@ -3,9 +3,11 @@
 //! Operations run detached from SSH (see `start`), so a dropped connection can't interrupt them.
 //! The client reads progress with `follow`, which it can call again after reconnecting.
 use crate::config::{Config, Runtime, SELF_CHECK};
+use crate::proxy::{self, Site};
+use crate::tailscale::{self, Tailnet};
 use crate::{firewall, units};
 use anyhow::{Context, Result, bail, ensure};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -25,6 +27,14 @@ const OPS: &str = "/var/lib/n1/ops";
 const FIREWALL: &str = "/etc/n1/firewall.nft";
 const FIREWALL_UNIT: &str = "n1firewall.service";
 const FIREWALL_REVERT: &str = "n1firewall-revert";
+const HOST: &str = "/etc/n1/host.json";
+const PROXY: &str = "/etc/n1/nginx.conf";
+const PROXY_UNIT: &str = "n1proxy.service";
+const NAMES: &str = "/etc/n1/names";
+const NAMES_SCRIPT: &str = "/etc/n1/publish-names.sh";
+const NAMES_UNIT: &str = "n1names.service";
+const DNS: &str = "/etc/n1/dnsmasq.conf";
+const DNS_UNIT: &str = "n1dns.service";
 const KEEP_RELEASES: usize = 3;
 const CHROME: &str = "google-chrome-stable";
 
@@ -38,6 +48,8 @@ pub enum AgentCmd {
     Exec { id: String, #[command(subcommand)] op: Op },
     Status { app: Option<String> },
     ConfirmFirewall,
+    /// Check the setting that the user made in their Tailscale account; prints the Pi's name
+    CheckTailscale,
 }
 
 #[derive(Subcommand)]
@@ -49,6 +61,20 @@ pub enum Op {
     Resume { app: String },
     Run { app: String, job: String },
     HostSetup,
+    EnableFeature { feature: Feature },
+}
+
+/// Optional parts of the host setup.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Feature {
+    Tailscale,
+}
+
+/// What n1 knows about the Pi itself.
+#[derive(Serialize, Deserialize, Default)]
+struct Host {
+    /// Set once the Tailscale feature is on.
+    tailscale: Option<Tailnet>,
 }
 
 /// What n1 knows about an installed app.
@@ -58,7 +84,9 @@ struct Record {
     /// Active release: a folder name under the app's releases.
     active: String,
     paused: bool,
-    ports: Vec<u16>,
+    /// The http services, by name.
+    #[serde(default)]
+    http: BTreeMap<String, Site>,
     packages: Vec<String>,
 }
 
@@ -82,6 +110,7 @@ pub fn main(cmd: AgentCmd) -> Result<i32> {
             run("systemctl", &["enable", "--quiet", FIREWALL_UNIT])?;
             Ok(0)
         }
+        AgentCmd::CheckTailscale => check_tailscale().map(|_| 0),
     }
 }
 
@@ -177,6 +206,7 @@ fn follow(id: &str, offset: u64) -> Result<i32> {
     let mut log = File::open(dir.join("log")).context("unknown operation")?;
     log.seek(SeekFrom::Start(offset))?;
     let mut out = std::io::stdout();
+    let mut last_alive = Instant::now();
     loop {
         // Read the state before the log, so output written just before the end isn't missed.
         let result = fs::read_to_string(dir.join("result")).ok();
@@ -188,7 +218,11 @@ fn follow(id: &str, offset: u64) -> Result<i32> {
         if let Some(r) = result {
             return Ok(r.trim().parse().unwrap_or(1));
         }
-        if !alive && !dir.join("result").exists() {
+        if alive {
+            last_alive = Instant::now();
+        }
+        // systemd doesn't answer while it is being updated, so one failed check means nothing.
+        if last_alive.elapsed() > Duration::from_secs(20) && !dir.join("result").exists() {
             bail!("the operation stopped without a result; check `journalctl -u n1op-{id}` on the Pi");
         }
         sleep(Duration::from_millis(250));
@@ -220,6 +254,7 @@ fn exec_locked(op: Op) -> Result<()> {
         Op::Resume { app } => set_paused(&app, false),
         Op::Run { app, job } => run_job(&app, &job),
         Op::HostSetup => host_setup(),
+        Op::EnableFeature { feature: Feature::Tailscale } => enable_tailscale(),
     }
 }
 
@@ -281,21 +316,17 @@ fn install(bundle: &Path, commit: &str, paused: bool) -> Result<()> {
     let app = cfg.name.as_str();
     let previous = load_record(app)?;
 
-    let taken = all_records()?.into_iter().map(|r| (r.app, r.ports)).collect();
-    firewall::check_clashes(app, &cfg.ports(), &taken)?;
-    for p in cfg.ports() {
-        let ours = previous.as_ref().is_some_and(|r| r.ports.contains(&p));
-        ensure!(ours || !port_open(p), "port {p} is already used by something n1 doesn't manage");
-    }
+    let http = assign_sites(&cfg, previous.as_ref())?;
     install_packages(&cfg)?;
     create_user(app)?;
+    apply_firewall(&load_host()?)?; // it lists all app users, and this one is about to build
 
     let short: String = commit.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect();
     let id = format!("{}-{short}", output("date", &["-u", "+%Y%m%d%H%M%S"])?);
     println!("Building release {id}");
     let result = build(&cfg, bundle, &id).and_then(|_| {
         let paused = paused || previous.as_ref().is_some_and(|r| r.paused);
-        let next = Record { app: app.into(), active: id.clone(), paused, ports: cfg.ports(), packages: cfg.packages.clone() };
+        let next = Record { app: app.into(), active: id.clone(), paused, http, packages: cfg.packages.clone() };
         switch(&next, previous.as_ref())
     });
     if let Err(e) = result {
@@ -308,6 +339,32 @@ fn install(bundle: &Path, commit: &str, paused: bool) -> Result<()> {
         remove_release(app, &r)?;
     }
     Ok(())
+}
+
+/// Checks the hostnames of an app's http services, and picks their ports.
+fn assign_sites(cfg: &Config, current: Option<&Record>) -> Result<BTreeMap<String, Site>> {
+    let none = BTreeMap::new();
+    let current = current.map_or(&none, |r| &r.http);
+    let hostnames = cfg.hostnames(&current.iter().map(|(s, site)| (s.clone(), site.hostname.clone())).collect())?;
+    if hostnames.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    ensure!(unit_exists(PROXY_UNIT), "this machine was set up by an older n1, without hostnames; run `n1 host setup` again");
+
+    let others: Vec<Record> = all_records()?.into_iter().filter(|r| r.app != cfg.name).collect();
+    let sites = || others.iter().flat_map(|r| r.http.values().map(move |s| (r, s)));
+    let taken = sites().map(|(r, s)| (s.hostname.clone(), r.app.clone())).collect();
+    proxy::check_clashes(&cfg.name, hostnames.values(), &taken, &pi_name()?)?;
+    for h in hostnames.values().filter(|h| !current.values().any(|s| s.hostname == **h)) {
+        // An unused name isn't answered at all, so this takes the full 2 seconds.
+        if let Ok(answer) = output("timeout", &["2", "avahi-resolve", "-n", &format!("{h}.local")])
+            && !answer.is_empty()
+        {
+            let address = answer.split_whitespace().last().unwrap_or_default();
+            bail!("another device on the network is already called {h}.local ({address}); set another `hostname` in deploy.toml");
+        }
+    }
+    proxy::assign(hostnames, current, &sites().map(|(_, s)| s.port).collect(), port_open)
 }
 
 fn remove_release(app: &str, id: &str) -> Result<()> {
@@ -379,6 +436,17 @@ fn apt(args: &[&str]) -> Result<()> {
     output("env", &a).map(drop) // very chatty, so only shown on failure
 }
 
+/// Installs the packages that aren't there yet.
+fn install_missing(packages: &[&str]) -> Result<()> {
+    let missing: Vec<&str> = packages.iter().copied().filter(|p| !installed_package(p)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    println!("Installing packages: {}", missing.join(", "));
+    apt(&["update"])?;
+    apt(&[&["install", "-y", "--no-install-recommends"], &missing[..]].concat())
+}
+
 fn install_packages(cfg: &Config) -> Result<()> {
     let mut wanted = cfg.packages.clone();
     if cfg.runtime == Some(Runtime::Python) {
@@ -415,9 +483,14 @@ fn install_chrome() -> Result<()> {
     let result = apt(&["install", "-y", deb]);
     let _ = fs::remove_file(deb);
     result?;
+    auto_update("google-chrome", "dl.google.com")
+}
+
+/// Lets Ubuntu's automatic updates use an extra apt source.
+fn auto_update(name: &str, site: &str) -> Result<()> {
     write_file(
-        Path::new("/etc/apt/apt.conf.d/52n1-google-chrome"),
-        "// Installed by n1: include Chrome in automatic updates.\nUnattended-Upgrade::Origins-Pattern { \"site=dl.google.com\"; };\n",
+        Path::new(&format!("/etc/apt/apt.conf.d/52n1-{name}")),
+        &format!("// Installed by n1: include {name} in automatic updates.\nUnattended-Upgrade::Origins-Pattern {{ \"site={site}\"; }};\n"),
         0o644,
     )
 }
@@ -469,6 +542,9 @@ fn switch(next: &Record, previous: Option<&Record>) -> Result<()> {
     verify(&render_units(next)?)?; // nothing has been touched yet, so there's nothing to restore
     let Err(e) = activate(next, true) else {
         println!("{} is on release {}{}", next.app, next.active, if next.paused { " (paused)" } else { "" });
+        for (service, site) in &next.http {
+            println!("{service}: {}", urls(site)?);
+        }
         return Ok(());
     };
     println!("Failed: {e:#}");
@@ -481,7 +557,7 @@ fn switch(next: &Record, previous: Option<&Record>) -> Result<()> {
         None => {
             remove_units(&next.app)?;
             let _ = fs::remove_file(record_path(&next.app));
-            apply_firewall()?;
+            apply_network()?;
             bail!("deploy failed; there was no earlier release, so nothing is active")
         }
     }
@@ -490,7 +566,7 @@ fn switch(next: &Record, previous: Option<&Record>) -> Result<()> {
 fn render_units(r: &Record) -> Result<BTreeMap<String, String>> {
     let (dir, secrets) = (release_dir(&r.app, &r.active), secrets_file(&r.app, &r.active));
     let cfg = release_config(&r.app, &r.active)?;
-    Ok(units::render(&cfg, &dir.to_string_lossy(), &secrets.to_string_lossy()))
+    Ok(units::render(&cfg, &dir.to_string_lossy(), &secrets.to_string_lossy(), &r.http.iter().map(|(s, site)| (s.clone(), site.port)).collect()))
 }
 
 fn activate(r: &Record, checks: bool) -> Result<()> {
@@ -509,7 +585,7 @@ fn activate(r: &Record, checks: bool) -> Result<()> {
     }
     run("systemctl", &["daemon-reload"])?;
     save_record(r)?;
-    apply_firewall()?;
+    apply_network()?;
 
     if checks && cfg.check.is_some() {
         println!("Running the app's check");
@@ -521,7 +597,7 @@ fn activate(r: &Record, checks: bool) -> Result<()> {
     }
     systemctl(&["enable", "--quiet"], &own)?;
     systemctl(&["restart"], &own)?;
-    if checks { health(&cfg) } else { Ok(()) }
+    if checks { health(&cfg, r) } else { Ok(()) }
 }
 
 /// Lets systemd check the units before anything is touched.
@@ -571,13 +647,13 @@ fn http_status(port: u16, path: &str) -> Result<u16> {
     Ok(std::str::from_utf8(&buf[9..])?.parse()?)
 }
 
-fn health(cfg: &Config) -> Result<()> {
-    for (name, svc) in &cfg.services {
+fn health(cfg: &Config, r: &Record) -> Result<()> {
+    for name in cfg.http.keys().chain(cfg.workers.keys()) {
         let unit = units::unit(&cfg.name, name, "service");
         let deadline = Instant::now() + Duration::from_secs(30);
-        let healthy = || match (svc.port, &svc.health) {
-            (Some(p), Some(h)) => http_status(p, h).is_ok_and(|s| s < 400),
-            (Some(p), None) => port_open(p),
+        let healthy = || match (r.http.get(name), cfg.http.get(name).and_then(|h| h.health.as_ref())) {
+            (Some(site), Some(path)) => http_status(site.port, path).is_ok_and(|s| s < 400),
+            (Some(site), None) => port_open(site.port),
             _ => true,
         };
         sleep(Duration::from_secs(2)); // long enough to notice an immediate crash
@@ -625,9 +701,8 @@ fn rollback(app: &str, to: Option<String>) -> Result<()> {
         None => all.into_iter().rev().find(|r| *r < current.active).context("there is no older release")?,
     };
     let cfg = release_config(app, &target)?;
-    let taken = all_records()?.into_iter().map(|r| (r.app, r.ports)).collect();
-    firewall::check_clashes(app, &cfg.ports(), &taken)?;
-    let next = Record { active: target, ports: cfg.ports(), packages: cfg.packages, ..current.clone() };
+    let http = assign_sites(&cfg, Some(&current))?;
+    let next = Record { active: target, http, packages: cfg.packages, ..current.clone() };
     switch(&next, Some(&current))
 }
 
@@ -641,7 +716,7 @@ fn uninstall(app: &str, purge: bool) -> Result<()> {
     let _ = fs::remove_file(record_path(app));
     remove_dir(Path::new(APPS).join(app))?;
     remove_dir(Path::new(SECRETS).join(app))?;
-    apply_firewall()?;
+    apply_network()?;
     let data = units::data_dir(app);
     if purge && user_exists {
         let uid = output("id", &["-u", &user])?;
@@ -707,9 +782,12 @@ fn status(app: Option<&str>) -> Result<()> {
             let next = show(&units::unit(&r.app, job, "timer"), "NextElapseUSecRealtime")?;
             println!("  job {job}: last {last}; next {}", if next.is_empty() { "none" } else { &next });
         }
-        for (name, s) in &cfg.services {
+        for name in cfg.http.keys().chain(cfg.workers.keys()) {
             let state = output("systemctl", &["show", "-P", "ActiveState", &units::unit(&r.app, name, "service")])?;
-            println!("  service {name}: {state}{}", s.port.map(|p| format!(", port {p}")).unwrap_or_default());
+            match r.http.get(name) {
+                Some(site) => println!("  http {name}: {state}, {}", urls(site)?),
+                None => println!("  worker {name}: {state}"),
+            }
         }
     }
     Ok(())
@@ -717,10 +795,192 @@ fn status(app: Option<&str>) -> Result<()> {
 
 // --- host --------------------------------------------------------------------
 
-fn apply_firewall() -> Result<()> {
-    let ports = all_records()?.into_iter().flat_map(|r| r.ports).collect();
-    write_file(Path::new(FIREWALL), &firewall::render(&ports), 0o644)?;
+fn load_host() -> Result<Host> {
+    match fs::read_to_string(HOST) {
+        Ok(t) => Ok(serde_json::from_str(&t)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Host::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The Pi's own name: what .local and Tailscale know it by, and the ending of app names on Tailscale.
+fn pi_name() -> Result<String> {
+    let name = fs::read_to_string("/proc/sys/kernel/hostname")?.trim().to_lowercase();
+    Ok(name.split('.').next().unwrap_or_default().to_string())
+}
+
+fn urls(site: &Site) -> Result<String> {
+    let suffix = load_host()?.tailscale.map(|_| pi_name()).transpose()?;
+    let urls: Vec<String> = proxy::names(&site.hostname, suffix.as_deref()).iter().map(|n| format!("http://{n}")).collect();
+    Ok(urls.join(" or "))
+}
+
+fn unit_exists(unit: &str) -> bool {
+    Path::new(UNITS).join(unit).exists()
+}
+
+/// Writes a file if it changed, and says whether it did.
+fn update_file(path: &str, text: &str, mode: u32) -> Result<bool> {
+    if fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Ok(false);
+    }
+    write_file(Path::new(path), text, mode)?;
+    Ok(true)
+}
+
+/// Writes one of n1's own units and its configuration, and (re)starts it if either changed.
+fn install_unit(unit: &str, text: &str, config_changed: bool) -> Result<()> {
+    let path = Path::new(UNITS).join(unit);
+    if update_file(&path.to_string_lossy(), text, 0o644)? {
+        run("systemctl", &["daemon-reload"])?;
+    } else if !config_changed && succeeds("systemctl", &["is-active", "--quiet", unit]) {
+        return Ok(());
+    }
+    run("systemctl", &["enable", "--quiet", unit])?;
+    run("systemctl", &["restart", unit])
+}
+
+fn apply_firewall(host: &Host) -> Result<()> {
+    // Lines look like "n1-app:x:997:997::/var/lib/n1/apps/app:/usr/sbin/nologin"
+    let users = fs::read_to_string("/etc/passwd")?;
+    let ids: Vec<u32> = users.lines().filter(|l| l.starts_with("n1-")).filter_map(|l| l.split(':').nth(2)?.parse().ok()).collect();
+    write_file(Path::new(FIREWALL), &firewall::render(&ids, host.tailscale.is_some()), 0o644)?;
     run("nft", &["-f", FIREWALL])
+}
+
+/// Brings the firewall, the proxy and the announced names in line with the installed apps.
+fn apply_network() -> Result<()> {
+    let host = load_host()?;
+    apply_firewall(&host)?;
+    if !unit_exists(PROXY_UNIT) {
+        return Ok(()); // set up by an older n1; `assign_sites` refuses apps that need this
+    }
+    let records = all_records()?;
+    let sites: Vec<&Site> = records.iter().flat_map(|r| r.http.values()).collect();
+    let suffix = host.tailscale.is_some().then(pi_name).transpose()?;
+    if write_proxy(&proxy::render(sites.iter().copied(), suffix.as_deref()))? {
+        run("systemctl", &["reload-or-restart", PROXY_UNIT])?;
+    }
+    let names: String = sites.iter().map(|s| format!("{}\n", s.hostname)).collect();
+    if update_file(NAMES, &names, 0o644)? {
+        run("systemctl", &["restart", NAMES_UNIT])?;
+    }
+    Ok(())
+}
+
+/// Replaces the proxy's configuration, but only with one that nginx accepts. Says whether it changed.
+fn write_proxy(text: &str) -> Result<bool> {
+    let new = format!("{PROXY}.new");
+    write_file(Path::new(&new), text, 0o644)?;
+    make_dir("/run/n1proxy", 0o755)?; // for the pid file; systemd removes it whenever the proxy stops
+    let valid = output("nginx", &["-t", "-q", "-c", &new]);
+    fs::remove_file(&new)?;
+    valid.context("nginx rejected the generated configuration")?;
+    update_file(PROXY, text, 0o644)
+}
+
+/// Installs the proxy and the service that announces app names on the local network.
+fn setup_hostnames() -> Result<()> {
+    if !unit_exists(PROXY_UNIT) {
+        ensure!(!port_open(80), "something else already uses port 80, which n1 needs for app hostnames; see `sudo ss -ltnp` on the Pi");
+        let had_nginx = installed_package("nginx");
+        install_missing(&["nginx", "avahi-daemon", "avahi-utils"])?;
+        if !had_nginx {
+            run("systemctl", &["disable", "--quiet", "--now", "nginx"])?; // n1 runs its own, with its own configuration
+        }
+    }
+    // Without apps at first; `apply_network` adds them.
+    let config_changed = !Path::new(PROXY).exists() && write_proxy(&proxy::render([], None))?;
+    install_unit(
+        PROXY_UNIT,
+        &format!(
+            "# Generated by n1\n[Unit]\nDescription=n1 proxy for app hostnames\nAfter=network.target\n\n\
+             [Service]\nExecStart=/usr/sbin/nginx -c {PROXY}\nExecReload=/usr/sbin/nginx -c {PROXY} -s reload\n\
+             RuntimeDirectory=n1proxy\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+        ),
+        config_changed,
+    )?;
+    let mut changed = update_file(NAMES_SCRIPT, include_str!("publish-names.sh"), 0o755)?;
+    if !Path::new(NAMES).exists() {
+        changed |= update_file(NAMES, "", 0o644)?;
+    }
+    install_unit(
+        NAMES_UNIT,
+        &format!(
+            "# Generated by n1\n[Unit]\nDescription=n1 app names on the local network\nWants=avahi-daemon.service\n\
+             After=avahi-daemon.service network-online.target\n\n\
+             [Service]\nExecStart={NAMES_SCRIPT} {NAMES}\nUser=avahi\nRestart=always\nRestartSec=5\n\n\
+             [Install]\nWantedBy=multi-user.target\n"
+        ),
+        changed,
+    )
+}
+
+/// Safe to repeat, also to pick up a changed address or name of the Pi.
+fn enable_tailscale() -> Result<()> {
+    ensure!(unit_exists(PROXY_UNIT), "run `n1 host setup` again first; this feature needs app hostnames");
+    if !succeeds("sh", &["-c", "command -v tailscale"]) {
+        install_tailscale()?;
+    }
+    // Only for inbound connections: the Pi keeps its own DNS and doesn't use networks shared by other devices.
+    let prefs = ["--accept-dns=false", "--accept-routes=false"];
+    let status = output("tailscale", &["status", "--json"]).unwrap_or_default();
+    let state = serde_json::from_str::<serde_json::Value>(&status).unwrap_or_default();
+    if state["BackendState"] == "Running" {
+        run("tailscale", &[&["set"], &prefs[..]].concat())?;
+    } else {
+        println!("Log in to Tailscale with the link below. This waits for up to 10 minutes");
+        run("tailscale", &[&["up", "--timeout=10m"], &prefs[..]].concat())?;
+    }
+    let tailnet = Tailnet { v4: output("tailscale", &["ip", "-4"])?, v6: output("tailscale", &["ip", "-6"])? };
+
+    install_missing(&["dnsmasq-base"])?;
+    let pi = pi_name()?;
+    let changed = update_file(DNS, &tailscale::dns_config(&tailnet, &pi), 0o644)?;
+    install_unit(
+        DNS_UNIT,
+        &format!(
+            "# Generated by n1\n[Unit]\nDescription=n1 app names for Tailscale devices\nAfter=network.target tailscaled.service\n\n\
+             [Service]\nExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file={DNS} --pid-file=\nRestart=always\nRestartSec=5\n\n\
+             [Install]\nWantedBy=multi-user.target\n"
+        ),
+        changed,
+    )?;
+    let host = Host { tailscale: Some(tailnet.clone()) };
+    write_file(Path::new(HOST), &serde_json::to_string_pretty(&host)?, 0o644)?;
+    apply_network()?;
+    println!("Tailscale is on: apps are also at http://NAME.{pi} for your Tailscale devices, once their DNS is set up");
+    println!("{}", tailscale::instructions(&tailnet, &pi));
+    Ok(())
+}
+
+fn install_tailscale() -> Result<()> {
+    println!("Installing Tailscale");
+    if !installed_package("curl") {
+        apt(&["update"])?;
+        apt(&["install", "-y", "curl", "ca-certificates"])?;
+    }
+    let source = "https://pkgs.tailscale.com/stable/ubuntu/resolute"; // Ubuntu 26.04, the only one n1 supports
+    for (from, to) in [
+        ("noarmor.gpg", "/usr/share/keyrings/tailscale-archive-keyring.gpg"),
+        ("tailscale-keyring.list", "/etc/apt/sources.list.d/tailscale.list"),
+    ] {
+        run("curl", &["-fsSL", "--retry", "3", "-o", to, &format!("{source}.{from}")])?;
+        fs::set_permissions(to, fs::Permissions::from_mode(0o644))?;
+    }
+    auto_update("tailscale", "pkgs.tailscale.com")?;
+    install_missing(&["tailscale"])
+}
+
+/// Exits with an error that says what is wrong, or prints the Pi's name.
+fn check_tailscale() -> Result<()> {
+    let tailnet = load_host()?.tailscale.context("Tailscale is not enabled")?;
+    let pi = pi_name()?;
+    match tailscale::check_split_dns(&output("tailscale", &["dns", "status", "--json"])?, &tailnet, &pi)? {
+        Ok(()) => println!("{pi}"),
+        Err(problem) => bail!("{problem}"),
+    }
+    Ok(())
 }
 
 fn host_setup() -> Result<()> {
@@ -729,8 +989,7 @@ fn host_setup() -> Result<()> {
     ensure!(has("ID=ubuntu") && has("VERSION_ID=26.04"), "n1 only supports Ubuntu 26.04");
     ensure!(!succeeds("sh", &["-c", "ufw status | grep -q '^Status: active'"]), "ufw is active and would conflict with n1's firewall; run `sudo ufw disable` first");
     if !succeeds("sh", &["-c", "command -v nft"]) {
-        apt(&["update"])?;
-        apt(&["install", "-y", "nftables"])?;
+        install_missing(&["nftables"])?;
     }
     for (d, mode) in [("/etc/n1", 0o755), (RECORDS, 0o755), (SECRETS, 0o700), (APPS, 0o755), (&units::data_dir(""), 0o755)] {
         make_dir(d, mode)?;
@@ -745,20 +1004,29 @@ fn host_setup() -> Result<()> {
         0o644,
     )?;
     run("systemctl", &["daemon-reload"])?;
+    setup_hostnames()?; // installs packages, so it must come before the 60 seconds start
     // Undone in 60 seconds unless the Mac confirms over a new connection that SSH still works.
     if !succeeds("systemctl", &["is-enabled", FIREWALL_UNIT]) {
         succeeds("systemctl", &["stop", &format!("{FIREWALL_REVERT}.timer")]);
         run("systemd-run", &["--quiet", "--collect", &format!("--unit={FIREWALL_REVERT}"), "--on-active=60",
             "sh", "-c", &format!("nft delete table inet n1; rm -f {FIREWALL}")])?;
     }
-    apply_firewall()?;
-    println!("Firewall is on: SSH and app ports accept connections from private addresses only");
+    apply_network()?;
+    println!("Firewall is on: SSH and apps accept connections from private addresses only");
+    println!("Apps get their own addresses, such as http://my-app.local. This Pi is {}.local", pi_name()?);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_from_before_hostnames_still_load() {
+        let old = r#"{"app": "a", "active": "1", "paused": true, "ports": [], "packages": ["p"]}"#;
+        let r: Record = serde_json::from_str(old).unwrap();
+        assert!(r.paused && r.http.is_empty());
+    }
 
     #[test]
     fn operation_ids_cannot_escape_the_folder() {

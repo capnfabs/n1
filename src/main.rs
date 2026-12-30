@@ -4,6 +4,8 @@ mod agent;
 mod client;
 mod config;
 mod firewall;
+mod proxy;
+mod tailscale;
 mod units;
 
 use anyhow::{Result, bail};
@@ -15,7 +17,7 @@ use std::io::Write;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// SSH destination, e.g. me@pi.local (default: deploy.toml, then ~/.config/n1/config.toml)
+    /// SSH destination, e.g. me@pi (default: `host` in ~/.config/n1/config.toml)
     #[arg(long, global = true, env = "N1_HOST")]
     host: Option<String>,
     #[command(subcommand)]
@@ -79,8 +81,10 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum HostCmd {
-    /// Prepare a Pi: check it and turn on the firewall. Safe to repeat
+    /// Prepare a Pi: check it, turn on the firewall and set up hostnames for apps. Safe to repeat
     Setup,
+    /// Turn on an optional feature. Safe to repeat
+    EnableFeature { feature: agent::Feature },
 }
 
 fn confirm(question: &str, expected: &str) -> Result<()> {
@@ -131,6 +135,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Pause { app } => simple("pause", app)?,
         Cmd::Resume { app } => simple("resume", app)?,
         Cmd::Host(HostCmd::Setup) => Remote::connect(host)?.host_setup()?,
+        Cmd::Host(HostCmd::EnableFeature { feature: agent::Feature::Tailscale }) => Remote::connect(host)?.enable_tailscale()?,
     }
     Ok(0)
 }

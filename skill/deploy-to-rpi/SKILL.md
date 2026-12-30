@@ -20,14 +20,17 @@ something, say so and suggest improving n1. Read-only SSH commands for debugging
 ## A new app
 
 1. Look at the repo: language, how it starts, tests, dependencies, state it writes, secrets, ports,
-   schedule, existing deploy files or cron entries. Run `n1 status` for the ports already in use.
+   schedule, existing deploy files or cron entries. Run `n1 status` for the hostnames already in use.
 2. Ask only what the repo doesn't answer. Usually:
    - Does it need the internet, or only the local network? (`internet`)
    - Which values are secret? They go in `~/.config/n1/<name>.env`, never in the repo.
    - Is a copy running elsewhere that must stop, and should its data move?
 3. Run `n1 init` and edit `deploy.toml`. Then check:
    - It writes only below `$HOME` (`/var/lib/n1/apps/<name>`; use `$HOME`, not the path itself) or `/tmp`.
-   - A service listens on `$PORT` on all addresses, not only localhost. Use ports from 8101 up.
+   - A web app is an `[http.NAME]` section and listens on `$PORT`, which n1 picks. Listening on localhost
+     is enough. It opens at `http://<hostname>.local`; the hostname is the app's name unless set.
+   - The app accepts that hostname (some frameworks have a list of allowed hosts).
+   - Something that runs all the time without being connected to is a `[workers.NAME]` section.
    - Dependencies are pinned, and exist for ARM64 Linux.
    - Code that uses local time matches `timezone`.
    - `check` proves the app can start on the Pi (dependencies, config, data folder) without side
@@ -39,8 +42,8 @@ something, say so and suggest improving n1. Read-only SSH commands for debugging
 5. Commit when the user agrees; `n1 push` ships only committed code.
 6. If going live has side effects or replaces another copy, use `n1 push --paused`, then `n1 run JOB`
    if that is harmless, and ask the user before `n1 resume`.
-7. Verify with `n1 status <name>` and `n1 logs`. For a service, also open
-   `http://<host>:<port>` from the Mac (`n1 push` prints the host). Report what you saw.
+7. Verify with `n1 status <name>` and `n1 logs`. For a web app, also open
+   the address that `n1 push` prints from the Mac. Report what you saw.
 8. Replace old install instructions in the app's README with the n1 commands.
 
 ## Existing apps
@@ -56,8 +59,10 @@ something, say so and suggest improving n1. Read-only SSH commands for debugging
 - "needs passwordless sudo" or "isn't set up yet": see "Set up a Pi" in the README. The user has to
   run the sudo step on the Pi.
 - The push rolled back: the output above "Failed:" has the app's own error.
-- `Operation not permitted` on bind: the app listens on a port it didn't declare.
-- Connections time out or are refused: `internet = true` is missing.
+- `Operation not permitted` on bind: the app listens on another port than `$PORT`.
+- "502 Bad Gateway": the app isn't running, or is paused. "No app has this address": wrong hostname.
+- Connections time out or are refused: `internet = true` is missing. Other Tailscale devices can't be
+  reached at all, on purpose.
 - `Read-only file system` or `Permission denied`: it writes outside its data folder.
 - Works by hand but not under n1: the sandbox. Relax one setting through `systemd = { … }` for that
   job, and explain why in a comment. Don't turn the sandbox off as a whole.

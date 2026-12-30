@@ -13,7 +13,9 @@ Needs Rust with the ARM64 Linux target (`rustup target add aarch64-unknown-linux
 
     make install     # installs `n1`, and links the deploy-to-rpi skill into ~/.claude/skills
 
-Set the default Pi in `~/.config/n1/config.toml`: `host = "me@pi.local"`.
+Set the default Pi in `~/.config/n1/config.toml`: `host = "me@pi"`. Use a name that already works with
+`ssh`. Many routers know devices by their plain name, and with Tailscale that also works away from home.
+`pi.local` works once the Pi is set up, but only at home.
 
 ## Set up a Pi
 
@@ -25,8 +27,16 @@ Anyone with your SSH key then has root on the Pi. Then, on the Mac:
 
     n1 host setup
 
-This turns on the firewall. If the Mac can't open a new SSH connection afterwards, the firewall
-turns itself off again within 60 seconds.
+This turns on the firewall and sets up hostnames for apps. If the Mac can't open a new SSH connection
+afterwards, the firewall turns itself off again within 60 seconds. Port 80 must be free.
+
+### Tailscale (optional)
+
+    n1 host enable-feature tailscale
+
+makes apps reachable from your Tailscale devices, at home and away. It installs Tailscale on the Pi,
+shows a link to log in, and then tells you which setting to add in Tailscale's admin console. n1 can't
+add it for you: it belongs to your account, not to the Pi.
 
 ## Commands
 
@@ -44,7 +54,6 @@ Without APP, the app in the current folder is used. `--host` or `N1_HOST` picks 
 ## deploy.toml
 
     name = "my-app"                  # lowercase letters, digits, dashes
-    host = "me@other-pi.local"       # optional
     test = "make test"               # on the Mac, before every push
     check = "python app.py --check"  # on the Pi, after installing; failure rolls back
     runtime = "python"               # makes .venv from `requirements` (default requirements.txt)
@@ -68,10 +77,13 @@ Without APP, the app in the current folder is used. `--host` or `N1_HOST` picks 
     [jobs.sync-now]                  # no schedule: only runs through `n1 run sync-now`
     command = "python sync.py --now"
 
-    [services.web]
-    command = "./server"             # must listen on $PORT, on all addresses
-    port = 8101
+    [http.web]                       # a web app, opened by hostname
+    command = "./server"             # must listen on $PORT, which n1 picks
+    hostname = "my-app"              # optional if this is the only http service: the app's name
     health = "/healthz"              # must answer below 400 after a push
+
+    [workers.queue]                  # runs all the time; nothing connects to it
+    command = "./worker"
 
 In commands, `python` is the app's venv and `./x` is a file in the release. They are not run by a
 shell. `$HOME` is the app's data folder, `/var/lib/n1/apps/<name>`, and the only place it
@@ -86,12 +98,32 @@ can write besides `/tmp`.
 - During a push, schedules stop, and running jobs are left to finish.
 - Each app has its own user and can't see other apps' data or change its own code.
 
+### Hostnames
+
+An app with the hostname `my-app` on a Pi called `pi` is at:
+
+| | At home | At home, with Tailscale | Away, with Tailscale |
+|---|---|---|---|
+| `http://my-app.local` | yes | yes | no |
+| `http://my-app.pi` | no | yes | yes |
+
+- `.local` names are announced on the local network (mDNS), so they need no setup and no internet.
+  Android 10 and 11 may not support them.
+- Names ending in `.pi` come from a small DNS server on the Pi, which only answers over Tailscale.
+- Some browsers search for `my-app.pi` instead of opening it. Type `http://` in front, or `/` at the end.
+- A push fails if another app or device already has the name.
+- A proxy (nginx) on port 80 passes requests on to the app. The app gets the original `Host`, and the
+  visitor's address in `X-Forwarded-For`. WebSockets work. An app's own port can't be reached directly.
+
 ### Network
 
-The firewall drops all inbound traffic except SSH and declared ports, and accepts those only from
+The firewall drops all inbound traffic except SSH and the proxy, and accepts those only from
 private addresses (10/8, 172.16/12, 192.168/16, link-local, and IPv6 fc00::/7). Traffic arriving
 straight from the internet is refused, even over a public IPv6 address. A tunnel or proxy that
 forwards from inside the network would get around this. App traffic is plain HTTP.
+
+Traffic from Tailscale is refused until the feature is turned on. After that, SSH, the proxy and the DNS
+server accept it. Apps can't open connections to other Tailscale devices, even with `internet = true`.
 
 Separately, systemd only lets each app listen on its own port, and without `internet = true` it can
 only talk to private addresses.

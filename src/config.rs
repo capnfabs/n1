@@ -10,8 +10,6 @@ pub const SELF_CHECK: &str = "self-check";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub name: String,
-    /// SSH destination; overrides the default in ~/.config/n1/config.toml.
-    pub host: Option<String>,
     /// Shell command run on the Mac before every push.
     pub test: Option<String>,
     /// Command run on the Pi after installing; failure rolls back.
@@ -36,7 +34,9 @@ pub struct Config {
     #[serde(default)]
     pub jobs: BTreeMap<String, Job>,
     #[serde(default)]
-    pub services: BTreeMap<String, Service>,
+    pub http: BTreeMap<String, Http>,
+    #[serde(default)]
+    pub workers: BTreeMap<String, Worker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -65,14 +65,26 @@ pub struct Job {
     pub systemd: BTreeMap<String, String>,
 }
 
+/// A service that people open by hostname. n1 picks its port and passes it on as $PORT.
+///
+/// Why there are separate kinds: `decisions/2026-12-30-http-tcp-and-worker-services.md`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Service {
+pub struct Http {
     pub command: String,
-    /// TCP port, opened to the local network and passed to the app as $PORT.
-    pub port: Option<u16>,
+    /// First part of the address, as in http://HOSTNAME.local. See `Config::hostnames` for the default.
+    pub hostname: Option<String>,
     /// HTTP path that must answer with a status below 400 after a deploy.
     pub health: Option<String>,
+    #[serde(default)]
+    pub systemd: BTreeMap<String, String>,
+}
+
+/// A service that nothing connects to.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    pub command: String,
     #[serde(default)]
     pub systemd: BTreeMap<String, String>,
 }
@@ -116,7 +128,7 @@ impl Config {
     fn validate(&self) -> Result<()> {
         const NAME_RULE: &str = "use lowercase letters, digits and dashes, at most 24 characters";
         ensure!(valid_name(&self.name), "name {:?}: {NAME_RULE}", self.name);
-        ensure!(!(self.jobs.is_empty() && self.services.is_empty()), "declare at least one job or service");
+        ensure!(!(self.jobs.is_empty() && self.http.is_empty() && self.workers.is_empty()), "declare at least one job, http service or worker");
         single_line("timezone", &self.timezone)?;
         for p in &self.packages {
             ensure!(
@@ -137,11 +149,13 @@ impl Config {
             single_line("check", c)?;
         }
         let mut names = BTreeSet::from([SELF_CHECK]);
-        for name in self.jobs.keys().chain(self.services.keys()) {
+        for name in self.jobs.keys().chain(self.http.keys()).chain(self.workers.keys()) {
             ensure!(valid_name(name), "{name:?}: {NAME_RULE}");
             ensure!(names.insert(name), "{name:?} is reserved or used twice");
         }
-        let extras = self.jobs.values().map(|j| &j.systemd).chain(self.services.values().map(|s| &s.systemd));
+        let extras = (self.jobs.values().map(|j| &j.systemd))
+            .chain(self.http.values().map(|h| &h.systemd))
+            .chain(self.workers.values().map(|w| &w.systemd));
         for (k, v) in extras.flatten() {
             ensure!(k.chars().all(|c| c.is_ascii_alphanumeric()), "systemd setting {k:?} is not valid");
             ensure!(!v.contains(['\n', '\r', '\0']), "systemd setting {k} must be a single line");
@@ -152,27 +166,46 @@ impl Config {
                 single_line(&format!("jobs.{name}.schedule"), s)?;
             }
         }
-        let mut ports = BTreeSet::new();
-        for (name, s) in &self.services {
-            single_line(&format!("services.{name}.command"), &s.command)?;
-            if let Some(p) = s.port {
-                ensure!(p >= 1024, "services.{name}.port must be 1024 or higher");
-                ensure!(ports.insert(p), "port {p} is used twice");
+        let mut hostnames = BTreeSet::new();
+        for (name, h) in &self.http {
+            single_line(&format!("http.{name}.command"), &h.command)?;
+            if let Some(host) = &h.hostname {
+                ensure!(valid_name(host), "http.{name}.hostname {host:?}: {NAME_RULE}, and leave out .local");
+                ensure!(hostnames.insert(host), "hostname {host:?} is used twice");
             }
-            match (&s.health, s.port) {
-                (Some(_), None) => bail!("services.{name}.health needs a port"),
-                (Some(h), _) => ensure!(
-                    h.starts_with('/') && h.chars().all(|c| c.is_ascii_graphic()),
-                    "services.{name}.health must be a path such as /healthz"
-                ),
-                _ => {}
+            if let Some(path) = &h.health {
+                ensure!(
+                    path.starts_with('/') && path.chars().all(|c| c.is_ascii_graphic()),
+                    "http.{name}.health must be a path such as /healthz"
+                );
             }
+        }
+        for (name, w) in &self.workers {
+            single_line(&format!("workers.{name}.command"), &w.command)?;
         }
         Ok(())
     }
 
-    pub fn ports(&self) -> Vec<u16> {
-        self.services.values().filter_map(|s| s.port).collect()
+    /// The hostname of every http service. A lone service gets the app's name; with several there is no
+    /// obvious default, so each needs its own. `installed` is what the Pi has now, and only makes the
+    /// error more helpful: usually the app had one service until this push.
+    pub fn hostnames(&self, installed: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+        if self.http.len() == 1 {
+            return Ok(self.http.iter().map(|(s, h)| (s.clone(), h.hostname.clone().unwrap_or_else(|| self.name.clone()))).collect());
+        }
+        let missing: Vec<&String> = self.http.iter().filter(|(_, h)| h.hostname.is_none()).map(|(s, _)| s).collect();
+        if missing.is_empty() {
+            return Ok(self.http.iter().filter_map(|(s, h)| Some((s.clone(), h.hostname.clone()?))).collect());
+        }
+        let all: Vec<&str> = self.http.keys().map(String::as_str).collect();
+        let mut msg = format!("{} has {} http services ({}), so each needs a `hostname` in deploy.toml.", self.name, all.len(), all.join(", "));
+        for s in missing {
+            msg += &match installed.get(s) {
+                Some(h) => format!("\n  To keep {s} at its current address, add `hostname = \"{h}\"` under [http.{s}]."),
+                None => format!("\n  Choose a hostname for {s}, such as `hostname = \"{}-{s}\"`, and add it under [http.{s}].", self.name),
+            };
+        }
+        bail!(msg)
     }
 }
 
@@ -223,12 +256,41 @@ mod tests {
         assert!(err(&format!("secrets=['A']\nenv={{A='1'}}\n{MINIMAL}")).contains("both"));
     }
 
+    const ONE: &str = "name='app'\n[http.web]\ncommand='x'\n";
+    const TWO: &str = "name='app'\n[http.web]\ncommand='x'\n[http.admin]\ncommand='y'\n";
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
     #[test]
-    fn rejects_port_problems() {
-        let two = "name='a'\n[services.x]\ncommand='x'\nport=8101\n[services.y]\ncommand='y'\nport=PORT\n";
-        assert!(err(&two.replace("PORT", "8101")).contains("used twice"));
-        assert!(err(&two.replace("PORT", "80")).contains("1024"));
-        assert_eq!(Config::parse(&two.replace("PORT", "8102")).unwrap().ports(), [8101, 8102]);
+    fn one_http_service_is_named_after_the_app() {
+        let hosts = |t: &str| Config::parse(t).unwrap().hostnames(&map(&[])).unwrap();
+        assert_eq!(hosts(ONE), map(&[("web", "app")]));
+        assert_eq!(hosts(&format!("{ONE}hostname='other'")), map(&[("web", "other")]));
+        assert_eq!(hosts(&format!("{ONE}[workers.w]\ncommand='w'")), map(&[("web", "app")]));
+        assert!(hosts(MINIMAL).is_empty());
+    }
+
+    #[test]
+    fn several_http_services_need_hostnames() {
+        let e = |installed| Config::parse(TWO).unwrap().hostnames(&map(installed)).unwrap_err().to_string();
+        let first_time = e(&[]);
+        assert!(first_time.contains("Choose a hostname for web") && first_time.contains("Choose a hostname for admin"), "{first_time}");
+        let grown = e(&[("web", "shop")]);
+        assert!(grown.contains("keep web at its current address, add `hostname = \"shop\"` under [http.web]"), "{grown}");
+        assert!(grown.contains("Choose a hostname for admin"), "{grown}");
+        let named = TWO.replace("'x'", "'x'\nhostname='app'").replace("'y'", "'y'\nhostname='app-admin'");
+        assert_eq!(Config::parse(&named).unwrap().hostnames(&map(&[])).unwrap(), map(&[("web", "app"), ("admin", "app-admin")]));
+    }
+
+    #[test]
+    fn rejects_bad_services() {
+        assert!(err(&format!("{ONE}hostname='app.local'")).contains("leave out .local"));
+        assert!(err(&TWO.replace("'x'", "'x'\nhostname='a'").replace("'y'", "'y'\nhostname='a'")).contains("used twice"));
+        assert!(err(&format!("{ONE}port=8101")).contains("port"));
+        assert!(err(&format!("{ONE}[workers.w]\ncommand='w'\nhealth='/'")).contains("health"));
+        assert!(err(&format!("{ONE}[workers.web]\ncommand='w'")).contains("used twice"));
     }
 
     #[test]
