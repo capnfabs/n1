@@ -130,6 +130,9 @@ fn neighbours() {
          ip addr add 203.0.113.1/24 dev v-wan; ip -n wan addr add 203.0.113.2/24 dev eth0
          ip addr add 2001:db8::1/64 dev v-wan nodad; ip -n wan addr add 2001:db8::2/64 dev eth0 nodad
          ip -n lan route add default via 10.99.0.1
+         ip addr add fd10:99::1/64 dev v-lan nodad; ip -n lan addr add fd10:99::2/64 dev eth0 nodad
+         ip -n lan route add default via fd10:99::1
+         for a in fd20:99::1 2001:db8:20::1; do ip addr del $a/64 dev $(ip -4 -o route get 192.0.2.1 | sed 's/.* dev \\([^ ]*\\).*/\\1/') 2>/dev/null; done
          ip netns del tail 2>/dev/null; ip link del tailscale0 2>/dev/null
          ip netns add tail; ip link add tailscale0 type veth peer name eth0 netns tail; ip link set tailscale0 up; ip -n tail link set eth0 up
          ip addr add 100.64.0.1/10 dev tailscale0; ip -n tail addr add 100.64.0.2/10 dev eth0
@@ -164,18 +167,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 "#;
 
-/// Looks a name up at one DNS or mDNS server: ask.py SERVER PORT NAME. Prints the IPv4 address.
+/// Looks a name up at one DNS or mDNS server: ask.py SERVER PORT NAME [4|6]. Prints the IPv4 or IPv6 address.
 const ASK: &str = r#"
 import socket, struct, sys
 server, port, name = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack(">HH", 1, 1)
+family, kind, size = (socket.AF_INET6, 28, 16) if sys.argv[4:] == ["6"] else (socket.AF_INET, 1, 4)
+question = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack(">HH", kind, 1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(2)
 s.sendto(struct.pack(">6H", 7, 0x100, 1, 0, 0, 0) + question, (server, port))
 reply = s.recv(4096)
 answers = struct.unpack(">H", reply[6:8])[0]
 if not answers: sys.exit("no answer")
-print(socket.inet_ntoa(reply[12 + len(question) + 12:][:4]))
+print(socket.inet_ntop(family, reply[12 + len(question) + 12:][:size]))
 "#;
 
 /// Stands in for the real command, which needs an account.
@@ -193,7 +197,13 @@ esac
 
 /// Looks up a .local name from the local network, by multicast like any client.
 fn local_address(name: &str) -> Option<String> {
-    let (ok, out) = vm(&format!("ip netns exec lan python3 /var/tmp/ask.py 224.0.0.251 5353 {name}.local"));
+    ask_local(name, 4)
+}
+fn local_address_v6(name: &str) -> Option<String> {
+    ask_local(name, 6)
+}
+fn ask_local(name: &str, ip_version: u8) -> Option<String> {
+    let (ok, out) = vm(&format!("ip netns exec lan python3 /var/tmp/ask.py 224.0.0.251 5353 {name}.local {ip_version}"));
     ok.then_some(out)
 }
 /// Opens an app by its .local name from the local network.
@@ -217,7 +227,7 @@ fn whole_life_of_apps() {
         ("manual.sh", "#!/bin/sh\necho manual-ran | tee -a $HOME/manual\n")]);
 
     // Not set up, then set up twice
-    fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=private\n").unwrap();
+    fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=und3clared\n").unwrap();
     job.fails(&["push"], "n1 host setup");
     vm_fails("ls -d /tmp/n1-bundle.*"); // secrets are not left behind
     job.ok(&["host", "setup"]);
@@ -231,7 +241,11 @@ fn whole_life_of_apps() {
         s.spawn(|| web_life(&web));
         s.spawn(tailscale_life);
     });
-    names_of_system_folders();
+    // Needs a time when no names change, because that restarts all announcements; these other apps have none
+    std::thread::scope(|s| {
+        s.spawn(announced_ipv6_addresses);
+        s.spawn(names_of_system_folders);
+    });
     // These disturb the whole VM
     dropped_connections(&job);
     reboot_and_uninstall(&job, &web);
@@ -244,7 +258,7 @@ fn job_life(job: &App) {
     job.sh("git checkout -q tick.sh");
     fs::write(job.config.join("e2e-job.env"), "").unwrap();
     job.fails(&["push"], "TOKEN is missing");
-    fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=private\n").unwrap();
+    fs::write(job.config.join("e2e-job.env"), "TOKEN=s3cret\nOTHER=und3clared\n").unwrap();
 
     // First install, paused, then running
     assert!(job.ok(&["push", "--paused"]).contains("check-ran"));
@@ -261,7 +275,7 @@ fn job_life(job: &App) {
     job.fails(&["run", "nope"], "no job");
     vm_ok("! test -e /var/lib/n1/apps/e2e-job/manual"); // pushes and resume must not start on-demand jobs
     assert!(job.ok(&["run", "manual"]).contains("manual-ran"));
-    vm_fails("grep -r private /etc/n1"); // undeclared secrets stay on the Mac
+    vm_fails("grep -r und3clared /etc/n1"); // undeclared secrets stay on the Mac
     vm_fails("sudo -u nobody cat /etc/n1/secrets/e2e-job/*.env");
     vm_fails("sudo -u n1-e2e-job sh -c \"cat /etc/n1/secrets/e2e-job/*.env\"");
     vm_fails("sudo -u n1-e2e-job touch /opt/n1/apps/e2e-job/releases/*/x");
@@ -359,13 +373,34 @@ fn web_life(web: &App) {
 
     // Going back also restores the names: by hand, and after a failed push
     web.ok(&["rollback"]);
-    wait_for("e2e-admin.local to disappear", 20, || local_address("e2e-admin").is_none());
+    wait_for("e2e-admin.local to disappear", 20, || local_address("e2e-admin").is_none() && local_address_v6("e2e-admin").is_none());
     wait_for_local("e2e-web", "hello");
     web.write("deploy.toml", "name='e2e-web'\n[http.web]\nhostname='e2e-other'\ncommand='/usr/bin/python3 -m http.server 8101'\n");
     web.commit();
     web.fails(&["push"], "is active again"); // binds a port that isn't $PORT
     wait_for_local("e2e-web", "hello");
     assert!(!vm_ok("cat /etc/n1/names /etc/n1/nginx.conf").contains("e2e-other"));
+}
+
+/// The Pi's private IPv6 address if it has one, or its link-local one; never a public one or Tailscale's.
+fn announced_ipv6_addresses() {
+    let v4 = local_address("e2e-web").expect("e2e-web.local has no IPv4 address");
+    let expect_v6 = |address: &str| {
+        wait_for(&format!("e2e-web.local to be at {address}"), 20, || {
+            assert_eq!(local_address("e2e-web").as_ref(), Some(&v4)); // not interrupted by changes to IPv6
+            local_address_v6("e2e-web").as_deref() == Some(address)
+        });
+    };
+    let interface = vm_ok("ip -4 -o route get 192.0.2.1 | sed 's/.* dev \\([^ ]*\\).*/\\1/'");
+    let link_local = vm_ok(&format!("ip -6 -o addr show dev {interface} scope link | sed 's/.* inet6 \\([^/]*\\).*/\\1/'"));
+    assert!(link_local.starts_with("fe80:"), "{link_local}");
+    expect_v6(&link_local);
+    vm_ok(&format!("for a in fd20:99::1 2001:db8:20::1; do ip addr add $a/64 dev {interface} nodad; done"));
+    expect_v6("fd20:99::1");
+    vm_ok("ip netns exec lan curl -gsf -m 5 --resolve 'e2e-web.local:80:[fd20:99::1]' http://e2e-web.local/ | grep -q 'for fd10:99::2'");
+    vm_ok(&format!("ip addr del fd20:99::1/64 dev {interface}"));
+    expect_v6(&link_local);
+    vm_ok(&format!("ip addr del 2001:db8:20::1/64 dev {interface}"));
 }
 
 fn site_port(app: &str, service: &str) -> String {
