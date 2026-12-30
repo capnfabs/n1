@@ -161,6 +161,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn black_erases_but_people_keep_their_color() {
+        let address = start(NEVER).await;
+        let (mut a, hello) = Page::open(&address).await;
+        let (mut b, _) = Page::open(&address).await;
+        a.expect(people(2)).await;
+        b.line((10, 10), (40, 10)).await;
+        for page in [&mut a, &mut b] {
+            assert_eq!(page.next().await["type"], "pixels");
+        }
+
+        a.send(json!({"type": "line", "from": [20, 10], "to": [20, 10], "black": true})).await;
+        let pixels = a.next().await;
+        assert_eq!((&pixels["type"], &pixels["color"]), (&json!("pixels"), &json!(0)));
+        assert_eq!(pixels["cells"].as_array().unwrap().len(), 9);
+        b.expect(pixels).await;
+        let (_c, hello_c) = Page::open(&address).await;
+        assert_eq!(pixel(&hello_c["cells"], 20, 10), 0);
+        assert_ne!(pixel(&hello_c["cells"], 30, 10), 0);
+        a.expect(people(3)).await;
+
+        a.send(json!({"type": "clear"})).await;
+        a.expect(clearing(5, &hello["color"])).await;
+    }
+
+    #[tokio::test]
     async fn nonsense_ends_the_connection() {
         let address = start(NEVER).await;
         let (mut a, _) = Page::open(&address).await;

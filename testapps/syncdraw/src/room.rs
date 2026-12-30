@@ -1,5 +1,5 @@
 //! What everyone shares: the canvas, who is here, and whether it's about to be cleared.
-use crate::canvas::{COLORS, Canvas, FIRST_COLOR, PALETTE};
+use crate::canvas::{BLACK, COLORS, Canvas, FIRST_COLOR, PALETTE};
 use axum::extract::ws::Utf8Bytes;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,7 +11,13 @@ const COUNTDOWN: u8 = 5;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Request {
-    Line { from: (i32, i32), to: (i32, i32) },
+    Line {
+        from: (i32, i32),
+        to: (i32, i32),
+        /// Instead of the person's own colour.
+        #[serde(default)]
+        black: bool,
+    },
     Clear,
     Cancel,
 }
@@ -41,7 +47,7 @@ struct Clearing {
     #[serde(skip)]
     id: u64,
     seconds: u8,
-    /// Of whoever started it.
+    /// Of whoever started it, even if they draw in black: `decisions/2026-12-30-syncdraw-server-draws.md`.
     color: u8,
 }
 
@@ -148,10 +154,11 @@ impl Person {
     pub fn handle(&self, request: Request) {
         let mut state = self.room.lock();
         match request {
-            Request::Line { from, to } if state.clearing.is_none() => {
-                let cells = state.canvas.line(from, to, self.color());
+            Request::Line { from, to, black } if state.clearing.is_none() => {
+                let color = if black { BLACK } else { self.color() };
+                let cells = state.canvas.line(from, to, color);
                 if !cells.is_empty() {
-                    self.room.tell(Message::Pixels { color: self.color(), cells });
+                    self.room.tell(Message::Pixels { color, cells });
                 }
             }
             Request::Clear if state.clearing.is_none() => {
@@ -210,7 +217,7 @@ mod tests {
         let (mut slow, _) = room.join();
         let (other, _) = room.join();
         for i in 0..3000 {
-            other.handle(Request::Line { from: (i % 200, i / 200), to: (i % 200, i / 200) });
+            other.handle(Request::Line { from: (i % 200, i / 200), to: (i % 200, i / 200), black: false });
             other.handle(Request::Clear);
             other.handle(Request::Cancel);
         }

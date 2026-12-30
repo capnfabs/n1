@@ -7,6 +7,8 @@ pub const PALETTE: [&str; 2 + COLORS] = [
     "#000000", "#ffffff", "#ff6c8b", "#f68000", "#bba500", "#00c737", "#00bdb6", "#00b2f6", "#9398ff", "#f350ff",
 ];
 pub const COLORS: usize = 8;
+/// The background, so drawing with it erases.
+pub const BLACK: u8 = 0;
 const WHITE: u8 = 1;
 pub const FIRST_COLOR: u8 = 2;
 
@@ -36,7 +38,7 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new() -> Self {
-        let mut c = Canvas { cells: vec![0; (SIZE * SIZE) as usize] };
+        let mut c = Canvas { cells: vec![BLACK; (SIZE * SIZE) as usize] };
         let advance = GLYPH.0 + 1;
         let width = (TEXT.len() as i32 * advance - 1) * TEXT_SCALE;
         let (left, top) = ((SIZE - width) / 2, (SIZE - GLYPH.1 * TEXT_SCALE) / 2);
@@ -140,7 +142,7 @@ mod tests {
     #[test]
     fn text_is_white_and_centred() {
         let c = Canvas::new();
-        assert!(c.cells.iter().all(|c| [0, WHITE].contains(c)));
+        assert!(c.cells.iter().all(|c| [BLACK, WHITE].contains(c)));
         let ink: Vec<i32> = (0..SIZE * SIZE).filter(|i| c.cells[*i as usize] == WHITE).collect();
         for positions in [ink.iter().map(|i| i % SIZE).collect::<Vec<_>>(), ink.iter().map(|i| i / SIZE).collect()] {
             let (before, after) = (positions.iter().min().unwrap(), SIZE - 1 - positions.iter().max().unwrap());
