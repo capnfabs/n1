@@ -1,0 +1,9 @@
+name = "syncdraw"
+test = "cargo test --locked"
+packages = ["cargo"]
+# $HOME is a cache here that survives pushes, so dependencies compile only once.
+build = 'CARGO_TARGET_DIR="$HOME/target" cargo build --release --locked && cp "$HOME/target/release/syncdraw" .'
+
+[http.web]
+command = "./syncdraw"
+health = "/"

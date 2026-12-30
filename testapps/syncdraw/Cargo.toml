@@ -1,0 +1,17 @@
+[package]
+name = "syncdraw"
+version = "0.1.0"
+edition = "2024"
+description = "A shared canvas, for trying out n1"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+fastrand = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["io-util"] }
+tokio-tungstenite = "0.29"
