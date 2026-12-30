@@ -262,7 +262,7 @@ pub fn push(host: Option<String>, opt: PushOptions) -> Result<()> {
         ensure!(Command::new("sh").args(["-c", test]).status()?.success(), "tests failed; nothing was deployed");
     }
 
-    let tar = if is_dirty { tar_working_folder()? } else { git(&["archive", "--format=tar", "HEAD:./"])? };
+    let tar = if is_dirty { tar_working_folder()? } else { tar_commit(Path::new("."))? };
     let remote = Remote::connect(host)?;
     println!("Pushing {} {commit} to {}", cfg.name, remote.host());
     let dir = remote.capture("umask 077; mktemp -d /tmp/n1-bundle.XXXXXXXXXX")?;
@@ -281,6 +281,12 @@ fn git(args: &[&str]) -> Result<Vec<u8>> {
     let o = Command::new("git").args(args).stderr(Stdio::inherit()).output()?;
     ensure!(o.status.success(), "`git {}` failed", args.join(" "));
     Ok(o.stdout)
+}
+
+/// The committed files of a folder, which may be a subfolder of its repo. git limits `HEAD` to the folder
+/// by itself; with `HEAD:./` the archive of a subfolder is empty.
+fn tar_commit(folder: &Path) -> Result<Vec<u8>> {
+    git(&["-C", folder.to_str().context("bad path")?, "archive", "--format=tar", "HEAD"])
 }
 
 /// Everything except ignored files, including uncommitted ones.
@@ -321,6 +327,27 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(quote("a'b $x"), r"'a'\''b $x'");
+    }
+
+    #[test]
+    fn commits_are_packed_from_the_root_or_a_subfolder() {
+        let repo = tempfile::tempdir().unwrap();
+        let sub = repo.path().join("apps/one");
+        fs::create_dir_all(sub.join("src")).unwrap();
+        for f in ["top", "apps/one/deploy.toml", "apps/one/src/main"] {
+            fs::write(repo.path().join(f), f).unwrap();
+        }
+        let script = "git init -q && git add -A && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm x";
+        assert!(Command::new("sh").args(["-ec", script]).current_dir(repo.path()).status().unwrap().success());
+        let files = |folder: &Path| {
+            let tar = repo.path().join("out.tar");
+            fs::write(&tar, tar_commit(folder).unwrap()).unwrap();
+            let o = Command::new("tar").arg("-tf").arg(&tar).output().unwrap();
+            let names = String::from_utf8(o.stdout).unwrap();
+            names.lines().filter(|l| !l.ends_with('/')).map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(files(&sub), ["deploy.toml", "src/main"]);
+        assert_eq!(files(repo.path()), ["apps/one/deploy.toml", "apps/one/src/main", "top"]);
     }
 
     #[test]
